@@ -232,43 +232,45 @@ describe("end-to-end over real HTTP OTLP (JSON protocol)", () => {
     const spans = allSpans();
     const byName = (name: string) => spans.filter((s) => s.name === name);
     assert.ok(byName("pi.session").length >= 1, "pi.session span");
-    assert.ok(byName("pi.interaction").length >= 1, "pi.interaction span");
+    assert.ok(byName("invoke_agent pi").length >= 1, "invoke_agent pi span");
     assert.ok(byName("pi.turn").length >= 2, "pi.turn spans");
-    assert.ok(byName("pi.llm_request").length >= 2, "pi.llm_request spans");
-    assert.ok(byName("pi.tool.read").length === 1, "pi.tool.read span");
+    assert.ok(byName("chat test-model").length >= 2, "chat test-model spans");
+    assert.ok(byName("execute_tool read").length === 1, "execute_tool read span");
 
     // Structure: the LLM span is a CLIENT span parented under the turn.
-    const llm = byName("pi.llm_request")[0]!;
-    assert.equal(llm.kind, 3, "llm_request is SpanKind.CLIENT (OTLP wire enum: 3) ");
+    const llm = byName("chat test-model")[0]!;
+    assert.equal(llm.kind, 3, "chat span is SpanKind.CLIENT (OTLP wire enum: 3) ");
     const turns = byName("pi.turn");
     assert.ok(
       turns.some((t) => t.spanId === llm.parentSpanId),
-      "llm_request parented under a turn",
+      "chat parented under a turn",
     );
-    const interaction = byName("pi.interaction")[0]!;
+    const interaction = byName("invoke_agent pi")[0]!;
     assert.ok(
       turns.some((t) => t.parentSpanId === interaction.spanId),
       "turn parented under the interaction",
     );
 
-    // gen_ai attributes on the LLM span, by value. Default dialect is 1.43:
-    // the registry provider key and usage-attribute names; no pre-registry keys.
+    // gen_ai attributes on the LLM span, by value. Default dialect is genai-0.1.0:
+    // the registry provider key, usage-attribute names, and convention span names.
     const llmAttrs = attrsToRecord(llm.attributes);
+    assert.equal(llmAttrs["gen_ai.operation.name"], "chat");
     assert.equal(llmAttrs["gen_ai.provider.name"], "test");
-    assert.equal(llmAttrs["gen_ai.system"], undefined, "1.43 does not write the pre-rename key");
+    assert.equal(llmAttrs["gen_ai.system"], undefined, "genai-0.1.0 does not write the pre-rename key");
     assert.equal(llmAttrs["gen_ai.request.model"], "test-model");
-    assert.equal(llmAttrs["gen_ai.request.stream"], true, "1.43 records gen_ai.request.stream");
+    assert.equal(llmAttrs["gen_ai.request.stream"], true, "genai-0.1.0 records gen_ai.request.stream");
     assert.equal(llmAttrs["gen_ai.usage.input_tokens"], 10);
     assert.equal(llmAttrs["gen_ai.usage.output_tokens"], 5);
     assert.equal(llmAttrs["gen_ai.usage.cache_read.input_tokens"], 3);
-    assert.equal(llmAttrs["gen_ai.usage.cache_read_input_tokens"], undefined, "1.43 does not write the pre-registry cache key");
+    assert.equal(llmAttrs["gen_ai.usage.cache_read_input_tokens"], undefined, "genai-0.1.0 does not write the pre-registry cache key");
     assert.deepEqual(llmAttrs["gen_ai.response.finish_reasons"], ["tool_use"]);
     // Extension-injected custom messages are part of the captured input.
-    const inputMessages = JSON.parse(String(llmAttrs["gen_ai.input.messages"])) as Array<{ parts: Array<{ content: string }> }>;
+    const inputMessages = llmAttrs["gen_ai.input.messages"] as Array<{ parts: Array<{ content: string }> }>;
+    assert.ok(Array.isArray(inputMessages), "structured input messages");
     assert.ok(inputMessages.some((m) => m.parts.some((p) => p.content === "extension context")), "custom message captured as input");
 
     // The tool span links back to the LLM span that requested it.
-    const tool = byName("pi.tool.read")[0]!;
+    const tool = byName("execute_tool read")[0]!;
     const toolAttrs = attrsToRecord(tool.attributes);
     assert.equal(toolAttrs["gen_ai.tool.name"], "read");
     assert.equal(toolAttrs["gen_ai.tool.call.id"], "t1");
@@ -288,16 +290,24 @@ describe("end-to-end over real HTTP OTLP (JSON protocol)", () => {
     assert.ok(eventNames.includes("pi.session.start"), "pi.session.start log");
     assert.ok(eventNames.includes("pi.session.end"), "pi.session.end log");
 
-    // Metrics arrive with the spec-true semconv names plus the pi.* set.
+    // Metrics arrive with the genai-0.1.0 semconv names plus the pi.* set.
     const metricNames = allMetricNames();
-    assert.ok(metricNames.includes("gen_ai.client.operation.duration"), "operation duration metric");
+    assert.ok(metricNames.includes("gen_ai.client.inference.duration"), "inference duration metric");
     assert.ok(metricNames.includes("pi.turn.count"), "turn count metric");
-    assert.ok(metricNames.includes("gen_ai.client.token.usage"), "token usage metric");
+    assert.ok(metricNames.includes("gen_ai.client.inference.operation.input_tokens"), "input token usage metric");
+    assert.ok(metricNames.includes("gen_ai.client.inference.operation.output_tokens"), "output token usage metric");
     assert.ok(metricNames.includes("pi.tool.calls"), "tool calls metric");
     assert.ok(!metricNames.some((n) => n.startsWith("gen_ai.client.") && ![
-      "gen_ai.client.operation.duration",
-      "gen_ai.client.token.usage",
-      "gen_ai.client.operation.time_to_first_chunk",
+      "gen_ai.client.inference.duration",
+      "gen_ai.client.inference.operation.input_tokens",
+      "gen_ai.client.inference.operation.output_tokens",
+      "gen_ai.client.inference.time_to_first_chunk",
+      "gen_ai.client.inference.time_per_output_chunk",
+      "gen_ai.client.inference.usage.input_tokens",
+      "gen_ai.client.inference.usage.output_tokens",
+      "gen_ai.client.inference.usage.cache_read.input_tokens",
+      "gen_ai.client.inference.usage.cache_write.input_tokens",
+      "gen_ai.client.inference.usage.reasoning.output_tokens",
     ].includes(n)), "no invented gen_ai.client.* metric names");
   });
 
@@ -348,14 +358,14 @@ describe("end-to-end over real HTTP OTLP (JSON protocol)", () => {
     const spans = allSpans();
     const session = spans.find((s) => s.name === "pi.session")!;
     assert.ok(session, "session span");
-    const interactions = spans.filter((s) => s.name === "pi.interaction");
+    const interactions = spans.filter((s) => s.name === "invoke_agent pi");
     assert.equal(interactions.length, 1, "retry does not open a second interaction");
     assert.equal(
       spans.filter((s) => s.name === "pi.turn").length, 2,
       "both runs' turn spans recorded",
     );
     assert.equal(
-      spans.filter((s) => s.name === "pi.llm_request").length, 2,
+      spans.filter((s) => s.name === "chat test-model").length, 2,
       "both runs' llm spans recorded",
     );
     for (const s of spans) {
@@ -631,12 +641,12 @@ describe("end-to-end over real HTTP OTLP (JSON protocol)", () => {
     const spans = allSpans();
     const session = spans.find((s) => s.name === "pi.session")!;
     assert.ok(session, "session span");
-    const interactions = spans.filter((s) => s.name === "pi.interaction");
+    const interactions = spans.filter((s) => s.name === "invoke_agent pi");
     assert.equal(interactions.length, 1, "one interaction for the extension-driven run");
     const ia = attrsToRecord(interactions[0]!.attributes);
     assert.equal(ia["pi.interaction.origin"], "agent", "agent origin, not a user prompt");
     assert.ok(spans.some((s) => s.name === "pi.turn" && s.traceId === session.traceId), "turn on session trace");
-    assert.ok(spans.some((s) => s.name === "pi.llm_request" && s.traceId === session.traceId), "llm on session trace");
+    assert.ok(spans.some((s) => s.name === "chat test-model" && s.traceId === session.traceId), "llm on session trace");
     const metricNames = allMetricNames();
     assert.ok(metricNames.includes("pi.turn.count"), "turn counted");
     assert.ok(!metricNames.includes("pi.prompt.count"), "agent-origin run is not counted as a user prompt");
@@ -685,7 +695,7 @@ describe("end-to-end over real HTTP OTLP (JSON protocol)", () => {
     const sa = attrsToRecord(session.attributes);
     assert.equal(sa["pi.session.id"], uuid, "canonical UUID, not the filename stem");
     assert.equal(sa["pi.session.parent_id"], parentUuid, "parent id normalized to the bare UUID");
-    const llm = spans.find((s) => s.name === "pi.llm_request")!;
+    const llm = spans.find((s) => s.name === "chat test-model")!;
     assert.equal(attrsToRecord(llm.attributes)["pi.session.id"], uuid, "session id consistent across spans");
   });
 
