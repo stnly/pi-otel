@@ -147,12 +147,30 @@ test("first content event on the model stream records time to first token", asyn
       },
       result: async () => undefined,
     };
+    const noopTelemetry = Object.freeze({});
+    let seenTelemetry: unknown;
+    let requestSpan: Promise<unknown> | undefined;
     const models = {
-      streamSimple: (_model: unknown, _context: unknown, _options: unknown) => stream,
+      streamSimple: (_model: unknown, _context: unknown, streamOptions: unknown) => {
+        const telemetry = (streamOptions as { telemetry?: { startSpan: Function } } | undefined)?.telemetry;
+        seenTelemetry = telemetry;
+        if (telemetry !== undefined) {
+          requestSpan = telemetry.startSpan(
+            { name: "pi.ai.request", attributes: { provider: "p1" } },
+            async (span: { addEvent: (name: string) => void }) => {
+              span.addEvent("pi.ai.first_chunk");
+            },
+          );
+        }
+        return stream;
+      },
     };
     const apiWithModels = { ...api, models };
     handlers.generation.beforeRequest({ messages: [{ role: "user" }] }, apiWithModels);
-    models.streamSimple({ id: "m1", provider: "p1" }, {}, {});
+    models.streamSimple({ id: "m1", provider: "p1" }, {}, { telemetry: noopTelemetry });
+    await requestSpan;
+    assert.ok(seenTelemetry !== noopTelemetry, "an inert host telemetry context is replaced");
+    assert.equal(typeof (seenTelemetry as { startSpan?: unknown }).startSpan, "function");
     stream.push({ type: "start", partial: {} });
     assert.equal(records.find((r) => r.instrument === "timeToFirstToken"), undefined, "start is TTFB, not TTFT");
     handlers.generation.beforeProviderRequest({ model: { id: "m1", provider: "p1" } }, apiWithModels);
@@ -168,11 +186,17 @@ test("first content event on the model stream records time to first token", asyn
       { provider: "p1", model: "m1", stopReason: "stop", content: [] },
       apiWithModels,
     );
-    const span = exporter.getFinishedSpans().find((s) => s.name === "pi.llm_request");
+    const finished = exporter.getFinishedSpans();
+    const span = finished.find((s) => s.name === "pi.llm_request");
     assert.ok(span);
     assert.equal(span.attributes[ATTR_GEN_AI_REQUEST_STREAM], true);
     assert.ok(typeof span.attributes[ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK] === "number");
     assert.ok(span.events.some((event) => event.name === EVENT_GEN_AI_FIRST_TOKEN));
+    const aiRequest = finished.find((s) => s.name === "pi.ai.request");
+    assert.ok(aiRequest, "pi-ai telemetry lands as a child span");
+    assert.equal(aiRequest.parentSpanContext?.spanId, span.spanContext().spanId);
+    assert.equal(aiRequest.spanContext().traceId, span.spanContext().traceId);
+    assert.ok(aiRequest.events.some((event) => event.name === "pi.ai.first_chunk"));
   } finally {
     await close();
   }

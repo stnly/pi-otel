@@ -29,8 +29,9 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { ROOT_CONTEXT, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
-import type { Attributes, Counter, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api";
+import type { Attributes, Context as OtelContext, Counter, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api";
 import { SeverityNumber, type LogAttributes, type Logger } from "@opentelemetry/api-logs";
+import { createOtelTelemetry } from "./pi-telemetry.js";
 import {
   ATTR_ERROR_TYPE,
   ATTR_EXCEPTION_MESSAGE,
@@ -327,7 +328,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     noteFirstToken(record);
   };
 
-  const observeStream = (stream: unknown, model: TraceModelRef): void => {
+  const observeStream = (stream: unknown, model: TraceModelRef, pending: PendingRequest | undefined): void => {
     if (typeof stream !== "object" || stream === null) return;
     const record: StreamRecord = {
       provider: typeof model.provider === "string" ? model.provider : undefined,
@@ -335,9 +336,6 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       seen: false,
       confirmed: false,
     };
-    // Bind the oldest request waiting for a stream. Hosts with beforeProviderRequest
-    // confirm the binding with the model below; older Durable has no such hook.
-    const pending = pendingRequests.shift();
     if (pending !== undefined) {
       pending.provider = record.provider;
       pending.model = record.model;
@@ -358,6 +356,28 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     }
   };
 
+  /**
+   * Give pi-ai's request telemetry an OTel parent under the open LLM span.
+   * An inert (frozen NOOP) or absent host adapter is replaced; a host's real
+   * pi-telemetry adapter is left alone.
+   */
+  const attachTelemetry = (
+    streamOptions: unknown,
+    parent: OtelContext | undefined,
+    request: PendingRequest | undefined,
+  ): unknown => {
+    if (parent === undefined || request === undefined) return streamOptions;
+    const base =
+      typeof streamOptions === "object" && streamOptions !== null
+        ? (streamOptions as Record<string, unknown>)
+        : {};
+    const existing = base["telemetry"];
+    if (existing !== undefined && existing !== null && !(typeof existing === "object" && Object.isFrozen(existing))) {
+      return streamOptions;
+    }
+    return { ...base, telemetry: createOtelTelemetry(options.tracer, parent) };
+  };
+
   const wrapModels = (models: TraceModels | undefined): void => {
     if (models === undefined || typeof models !== "object" || models === null) return;
     if (wrappedModels.has(models)) return;
@@ -366,9 +386,15 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       const original = models[method];
       if (typeof original !== "function") continue;
       try {
-        models[method] = function (this: unknown, model: TraceModelRef, context: unknown, options: unknown) {
-          const stream = original.call(this, model, context, options);
-          observeStream(stream, model);
+        models[method] = function (this: unknown, model: TraceModelRef, context: unknown, streamOptions: unknown) {
+          // Bind the oldest request waiting for a stream. Hosts with
+          // beforeProviderRequest confirm the binding with the model below;
+          // older Durable has no such hook.
+          const pending = pendingRequests.shift();
+          const parent = pending?.span === undefined ? undefined : trace.setSpan(ROOT_CONTEXT, pending.span);
+          const nextOptions = attachTelemetry(streamOptions, parent, pending);
+          const stream = original.call(this, model, context, nextOptions);
+          observeStream(stream, model, pending);
           return stream;
         } as TraceModels[typeof method];
       } catch {

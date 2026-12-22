@@ -13,6 +13,7 @@ import type { Extension } from "@earendil-works/pi-durable";
 import { conversationTraceId, createTraceHandlers, type TraceCoreOptions } from "./trace-core.js";
 
 export { conversationTraceId };
+export { createOtelTelemetry, type PiTelemetryContext, type PiTelemetrySpan } from "./pi-telemetry.js";
 
 export interface DurableTraceOptions extends TraceCoreOptions {}
 
