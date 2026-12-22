@@ -126,6 +126,16 @@ Generation hooks emit `pi.llm_request` (`gen_ai.operation.name=chat`, provider, 
 
 `metadata_only` ships no prompt, completion, or tool payload. Metrics and logs from the coding-agent entry are not part of this path.
 
+## Pi Roam
+
+The same folder is a Pi Roam plugin (`plugin.json`, `src/worker.ts`). Add it as a plugin source:
+
+```
+pi-roam plugin install ~/src/pi-otel
+```
+
+The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token is not emitted because Durable's hooks see the final assistant message, not streamed chunks; `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
+
 ## Quick start
 
 Point the extension at an OTLP/HTTP backend and run pi.
@@ -263,7 +273,7 @@ Anything you put in `OTEL_RESOURCE_ATTRIBUTES` overrides or extends these.
 npm test
 ```
 
-Tests span seven layers: config resolution, attribute helpers, the span tracker, metric instrument naming, the SDK lifecycle, the `/otel-status` command, and an end-to-end run over a loopback OTLP/HTTP sink. The end-to-end test replays a full session — including a provider-error auto-retry re-run — through a fake `ExtensionAPI` and asserts that traces, metrics, and logs all arrive over HTTP with the documented span names and that retried runs stay inside one interaction. `npm run typecheck` covers `src/` and `test/`; `npm run coverage` prints a per-file coverage report. CI runs both on Node 22 and 24. Requires Node 22+.
+Tests span seven layers: config resolution, attribute helpers, the span tracker, metric instrument naming, the SDK lifecycle, the `/otel-status` command, and an end-to-end run over a loopback OTLP/HTTP sink. The end-to-end test replays a full session — including a provider-error auto-retry re-run — through a fake `ExtensionAPI` and asserts that traces, metrics, and logs all arrive over HTTP with the documented span names and that retried runs stay inside one interaction. `npm run typecheck` covers `src/` and `test/`; it needs `@earendil-works/pi-roam` installed for the worker facet's types (`npm install --no-save @earendil-works/pi-roam`, which CI runs). `npm run coverage` prints a per-file coverage report. CI runs both on Node 22 and 24. Requires Node 22+.
 
 ## License
 
