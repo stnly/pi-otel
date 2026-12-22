@@ -20,8 +20,11 @@ jobs:
           cache: npm
       - run: npm ci
       # Pi Roam provides @earendil-works/pi-roam at runtime, so it is an
-      # optional peer rather than a dependency. Install it here for the types
-      # src/worker.ts compiles against.
-      - run: npm install --no-save --no-package-lock @earendil-works/pi-roam@^1.11.0
+      # optional peer rather than a dependency. Install it outside the tree and
+      # link it in for the types src/worker.ts compiles against.
+      - name: install pi-roam types
+        run: |
+          npm install --prefix /tmp/pi-roam-types --no-package-lock @earendil-works/pi-roam@^1.11.0
+          ln -s /tmp/pi-roam-types/node_modules/@earendil-works/pi-roam node_modules/@earendil-works/pi-roam
       - run: npm run typecheck
       - run: npm test
