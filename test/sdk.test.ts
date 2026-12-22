@@ -1,5 +1,6 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { hostname } from "node:os";
 import { trace, metrics, diag, DiagLogLevel } from "@opentelemetry/api";
 import { logs as logsApi } from "@opentelemetry/api-logs";
 import {
@@ -594,9 +595,37 @@ describe("detectHostId", () => {
     assert.ok(id.length > 0, "host id is non-empty");
   });
 
-  test("on non-linux platforms it falls back to hostname", { skip: process.platform === "linux" }, () => {
+  test("on non-linux platforms it falls back to hostname", () => {
     // On non-linux there is no machine-id file; the result must equal hostname().
-    assert.equal(detectHostId(), require("node:os").hostname());
+    assert.equal(
+      detectHostId("darwin", () => {
+        throw new Error("ENOENT");
+      }),
+      hostname(),
+    );
+  });
+
+  test("on linux with no machine-id file it falls back to hostname", () => {
+    assert.equal(
+      detectHostId("linux", () => {
+        throw new Error("ENOENT");
+      }),
+      hostname(),
+    );
+  });
+
+  test("on linux it returns the trimmed machine-id", () => {
+    assert.equal(detectHostId("linux", () => "abc123\n"), "abc123");
+  });
+
+  test("on linux it tries the dbus machine-id when /etc/machine-id is empty", () => {
+    const reads: string[] = [];
+    const id = detectHostId("linux", (path) => {
+      reads.push(path);
+      return path === "/etc/machine-id" ? "  \n" : "dbus-id\n";
+    });
+    assert.equal(id, "dbus-id");
+    assert.deepEqual(reads, ["/etc/machine-id", "/var/lib/dbus/machine-id"]);
   });
 });
 

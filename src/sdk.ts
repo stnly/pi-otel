@@ -383,12 +383,17 @@ export function processOwner(
 }
 /**
  * Detect a stable host.id. Falls back to hostname when no platform id exists.
+ * `platform` and `readFile` are injectable so the fallback paths can be tested
+ * on any host OS.
  */
-export function detectHostId(): string {
-  if (process.platform === "linux") {
+export function detectHostId(
+  platform: NodeJS.Platform = process.platform,
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): string {
+  if (platform === "linux") {
     for (const candidate of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
       try {
-        const id = readFileSync(candidate, "utf8").trim();
+        const id = readFile(candidate).trim();
         if (id) return id;
       } catch {
         // missing or unreadable — try the next candidate
