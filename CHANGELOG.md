@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- Pi Roam plugin entry (`plugin.json`, `src/worker.ts`). The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`) and contributes one always-installed Durable extension through `HarnessPlugins`. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start`, `pi.session.end`, `pi.session.compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). The session id comes from `WorkerRuntime`; session duration, the session end log and the final flush run from `WorkerRuntime.atEnd`. Time to first token is not emitted because Durable's generation hooks see the final assistant message, not streamed chunks.
+- Shared Durable trace handlers in `src/trace-core.ts`; `pi-otel/pi-durable` and the Pi Roam worker facet both bind them. The handlers take optional metric instruments and a logger, and add `beforeProviderRequest`, `beforeCompact` and session start/end hooks for the metric and log paths.
+- `chord.external` lists the OTel packages so the Pi Roam plugin build keeps them external, and `@grpc/grpc-js` is a direct dependency for gRPC metadata on the plugin path. `@earendil-works/pi-roam` is an optional peer.
+
+### Fixed
+
+- `detectHostId` takes injectable `platform` and `readFile` arguments, so the non-Linux and missing-machine-id fallbacks to `hostname()` are tested on every host instead of skipped on Linux.
+- Config tests point `HOME` at an empty temp directory, so a developer's `~/.pi/agent/settings.json` cannot override the defaults they assert.
+
+### Changed
+
+- CI installs `@earendil-works/pi-roam` without saving it before the typecheck, so `src/worker.ts` compiles against the host types without adding a runtime dependency.
+
 ## [0.4.0] - 2026-10-19
 
 ### Added
