@@ -82,7 +82,6 @@ export const EVENT_GEN_AI_USER_MESSAGE = "gen_ai.user.message";
 export const EVENT_GEN_AI_TOOL_MESSAGE = "gen_ai.tool.message";
 export const EVENT_GEN_AI_ASSISTANT_MESSAGE = "gen_ai.assistant.message";
 export const EVENT_GEN_AI_CHOICE = "gen_ai.choice";
-export const EVENT_GEN_AI_FIRST_TOKEN = "gen_ai.first_token";
 export const EVENT_GEN_AI_COMPLETION = "gen_ai.completion";
 
 // ---------------------------------------------------------------------------

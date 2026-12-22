@@ -89,7 +89,6 @@ import {
   EVENT_GEN_AI_ASSISTANT_MESSAGE,
   EVENT_GEN_AI_CHOICE,
   EVENT_GEN_AI_COMPLETION,
-  EVENT_GEN_AI_FIRST_TOKEN,
   EVENT_GEN_AI_TOOL_MESSAGE,
   EVENT_GEN_AI_USER_MESSAGE,
   hashPrompt,
@@ -484,7 +483,6 @@ export class SpanTracker {
     if (this.semconv === "1.43") {
       this.llm.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
-    this.llm.span.addEvent(EVENT_GEN_AI_FIRST_TOKEN, { elapsed_s: elapsedSec } as Attributes);
   }
 
   noteLlmComplete(message: { role?: string }): void {

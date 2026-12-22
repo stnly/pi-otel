@@ -31,7 +31,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { ROOT_CONTEXT, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
 import type { Attributes, Context as OtelContext, Counter, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api";
 import { SeverityNumber, type LogAttributes, type Logger } from "@opentelemetry/api-logs";
-import { createOtelTelemetry } from "./pi-telemetry.js";
 import {
   ATTR_ERROR_TYPE,
   ATTR_EXCEPTION_MESSAGE,
@@ -65,7 +64,6 @@ import {
   ATTR_PI_CWD,
   ATTR_PI_SESSION_ID,
   ATTR_PI_TOOL_IS_ERROR,
-  EVENT_GEN_AI_FIRST_TOKEN,
   GEN_AI_SYSTEM,
   SPAN_LLM_REQUEST,
   clampAttr,
@@ -301,7 +299,6 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     if (semconv === "1.43") {
       request.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
-    request.span.addEvent(EVENT_GEN_AI_FIRST_TOKEN, { elapsed_s: elapsedSec } as Attributes);
   };
 
   const findLastStream = (match: (stream: StreamRecord) => boolean): StreamRecord | undefined => {
@@ -356,28 +353,6 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     }
   };
 
-  /**
-   * Give pi-ai's request telemetry an OTel parent under the open LLM span.
-   * An inert (frozen NOOP) or absent host adapter is replaced; a host's real
-   * pi-telemetry adapter is left alone.
-   */
-  const attachTelemetry = (
-    streamOptions: unknown,
-    parent: OtelContext | undefined,
-    request: PendingRequest | undefined,
-  ): unknown => {
-    if (parent === undefined || request === undefined) return streamOptions;
-    const base =
-      typeof streamOptions === "object" && streamOptions !== null
-        ? (streamOptions as Record<string, unknown>)
-        : {};
-    const existing = base["telemetry"];
-    if (existing !== undefined && existing !== null && !(typeof existing === "object" && Object.isFrozen(existing))) {
-      return streamOptions;
-    }
-    return { ...base, telemetry: createOtelTelemetry(options.tracer, parent, ["pi.ai.request"]) };
-  };
-
   const wrapModels = (models: TraceModels | undefined): void => {
     if (models === undefined || typeof models !== "object" || models === null) return;
     if (wrappedModels.has(models)) return;
@@ -391,9 +366,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
           // beforeProviderRequest confirm the binding with the model below;
           // older Durable has no such hook.
           const pending = pendingRequests.shift();
-          const parent = pending?.span === undefined ? undefined : trace.setSpan(ROOT_CONTEXT, pending.span);
-          const nextOptions = attachTelemetry(streamOptions, parent, pending);
-          const stream = original.call(this, model, context, nextOptions);
+          const stream = original.call(this, model, context, streamOptions);
           observeStream(stream, model, pending);
           return stream;
         } as TraceModels[typeof method];

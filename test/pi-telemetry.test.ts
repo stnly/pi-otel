@@ -112,51 +112,6 @@ test("propagation round-trips a W3C traceparent and children nest under the extr
   }
 });
 
-test("folded spans attach events and status to the parent without a child span", async () => {
-  const { exporter, tracer, close } = setup();
-  try {
-    const parent = tracer.startSpan("pi.llm_request");
-    const context = createOtelTelemetry(tracer, trace.setSpan(ROOT_CONTEXT, parent), ["pi.ai.request"]);
-    await context.startSpan({ name: "pi.ai.request", attributes: { provider: "p1" } }, async (span) => {
-      span.addEvent("pi.ai.first_chunk");
-      span.setAttributes({ model: "m1" });
-    });
-    await context.startSpan({ name: "pi.other" }, async () => {});
-    parent.end();
-    const spans = exporter.getFinishedSpans();
-    const llm = spans.find((span) => span.name === "pi.llm_request");
-    assert.ok(llm);
-    assert.equal(spans.find((span) => span.name === "pi.ai.request"), undefined);
-    assert.ok(spans.find((span) => span.name === "pi.other"));
-    assert.ok(llm.events.some((event) => event.name === "pi.ai.first_chunk"));
-    assert.equal(llm.attributes.provider, undefined);
-    assert.equal(llm.attributes.model, undefined);
-  } finally {
-    await close();
-  }
-});
-
-test("a folded span records an error on the parent", async () => {
-  const { exporter, tracer, close } = setup();
-  try {
-    const parent = tracer.startSpan("pi.llm_request");
-    const context = createOtelTelemetry(tracer, trace.setSpan(ROOT_CONTEXT, parent), ["pi.ai.request"]);
-    await assert.rejects(
-      context.startSpan({ name: "pi.ai.request" }, async () => {
-        throw new Error("boom");
-      }),
-      /boom/,
-    );
-    parent.end();
-    const llm = exporter.getFinishedSpans().find((span) => span.name === "pi.llm_request");
-    assert.ok(llm);
-    assert.equal(llm.status.code, SpanStatusCode.ERROR);
-    assert.equal(llm.status.message, "boom");
-  } finally {
-    await close();
-  }
-});
-
 test("an explicit OTel parent nests the context's spans under it", async () => {
   const { exporter, tracer, close } = setup();
   try {

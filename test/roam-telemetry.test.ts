@@ -13,7 +13,6 @@ import {
   ATTR_GEN_AI_REQUEST_MODEL,
   ATTR_GEN_AI_REQUEST_STREAM,
   ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
-  EVENT_GEN_AI_FIRST_TOKEN,
 } from "../src/attrs.ts";
 import { createTraceHandlers, type TraceHookApi, type TraceMetrics } from "../src/trace-core.ts";
 
@@ -149,28 +148,16 @@ test("first content event on the model stream records time to first token", asyn
     };
     const noopTelemetry = Object.freeze({});
     let seenTelemetry: unknown;
-    let requestSpan: Promise<unknown> | undefined;
     const models = {
       streamSimple: (_model: unknown, _context: unknown, streamOptions: unknown) => {
-        const telemetry = (streamOptions as { telemetry?: { startSpan: Function } } | undefined)?.telemetry;
-        seenTelemetry = telemetry;
-        if (telemetry !== undefined) {
-          requestSpan = telemetry.startSpan(
-            { name: "pi.ai.request", attributes: { provider: "p1" } },
-            async (span: { addEvent: (name: string) => void }) => {
-              span.addEvent("pi.ai.first_chunk");
-            },
-          );
-        }
+        seenTelemetry = (streamOptions as { telemetry?: unknown } | undefined)?.telemetry;
         return stream;
       },
     };
     const apiWithModels = { ...api, models };
     handlers.generation.beforeRequest({ messages: [{ role: "user" }] }, apiWithModels);
     models.streamSimple({ id: "m1", provider: "p1" }, {}, { telemetry: noopTelemetry });
-    await requestSpan;
-    assert.ok(seenTelemetry !== noopTelemetry, "an inert host telemetry context is replaced");
-    assert.equal(typeof (seenTelemetry as { startSpan?: unknown }).startSpan, "function");
+    assert.equal(seenTelemetry, noopTelemetry, "the host telemetry context is left unchanged");
     stream.push({ type: "start", partial: {} });
     assert.equal(records.find((r) => r.instrument === "timeToFirstToken"), undefined, "start is TTFB, not TTFT");
     handlers.generation.beforeProviderRequest({ model: { id: "m1", provider: "p1" } }, apiWithModels);
@@ -191,10 +178,8 @@ test("first content event on the model stream records time to first token", asyn
     assert.ok(span);
     assert.equal(span.attributes[ATTR_GEN_AI_REQUEST_STREAM], true);
     assert.ok(typeof span.attributes[ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK] === "number");
-    assert.ok(span.events.some((event) => event.name === EVENT_GEN_AI_FIRST_TOKEN));
-    assert.equal(finished.find((s) => s.name === "pi.ai.request"), undefined, "pi.ai.request folds into pi.llm_request");
-    assert.ok(span.events.some((event) => event.name === "pi.ai.first_chunk"));
-    assert.equal(span.attributes.provider, undefined, "duplicate pi.ai attributes are not copied");
+    assert.deepEqual(span.events, [], "no custom span events are added to the gen_ai span");
+    assert.equal(finished.find((s) => s.name === "pi.ai.request"), undefined);
   } finally {
     await close();
   }

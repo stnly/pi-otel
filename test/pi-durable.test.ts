@@ -9,7 +9,7 @@ import { BasicTracerProvider, InMemorySpanExporter } from "@opentelemetry/sdk-tr
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Type, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, EVENT_GEN_AI_FIRST_TOKEN } from "../src/attrs.ts";
+import { ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK } from "../src/attrs.ts";
 import { conversationTraceId, createDurableTraces } from "../src/pi-durable.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -87,7 +87,6 @@ test("a durable turn emits a chat span and a linked tool span on one trace", asy
     typeof finished.attributes[ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK] === "number",
     "the chat span records time to first chunk",
   );
-  assert.ok(finished.events.some((event) => event.name === EVENT_GEN_AI_FIRST_TOKEN));
 
   const tool = spans.find((span) => span.name === "pi.tool.echo");
   assert.ok(tool);

@@ -1158,8 +1158,7 @@ describe("time to first token", () => {
     await h.flush();
     const llm = h.span(SPAN_LLM_REQUEST);
     assert.ok(llm);
-    const firstTokenEvents = llm.events.filter(e => e.name === "gen_ai.first_token");
-    assert.equal(firstTokenEvents.length, 1);
+    assert.deepEqual(llm.events.filter(e => e.name === "gen_ai.first_token"), []);
     assert.ok(h.metrics.histograms["ttft"]?.length === 1);
   });
 });
