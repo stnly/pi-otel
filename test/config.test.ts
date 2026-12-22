@@ -1,5 +1,8 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   resolveConfig,
   resolveSignalEndpoint,
@@ -63,6 +66,9 @@ const ENV_KEYS = [
 ] as const;
 
 let saved: Record<string, string | undefined> = {};
+let savedHome: string | undefined;
+let savedUserProfile: string | undefined;
+let fakeHome = "";
 
 beforeEach(() => {
   saved = {};
@@ -70,6 +76,13 @@ beforeEach(() => {
     saved[k] = process.env[k];
     delete process.env[k];
   }
+  // Isolate from the developer's ~/.pi/agent/settings.json so default-value
+  // tests see no global settings.
+  savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
+  fakeHome = mkdtempSync(join(tmpdir(), "pi-otel-home-"));
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
 });
 
 afterEach(() => {
@@ -77,6 +90,11 @@ afterEach(() => {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
   }
+  if (savedHome === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
+  rmSync(fakeHome, { recursive: true, force: true });
 });
 
 // --- resolveSignalEndpoint --------------------------------------------------
