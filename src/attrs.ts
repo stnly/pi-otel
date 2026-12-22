@@ -63,6 +63,7 @@ export const ATTR_GEN_AI_REASONING_OUTPUT_TOKENS = "gen_ai.usage.reasoning.outpu
 export const ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS = "gen_ai.usage.cache_write.input_tokens";
 export const ATTR_GEN_AI_CONVERSATION_COMPACTED = "gen_ai.conversation.compacted";
 export const ATTR_GEN_AI_TOKEN_MODALITY = "gen_ai.token.modality";
+export const ATTR_GEN_AI_SYSTEM_INSTRUCTIONS = "gen_ai.system_instructions";
 export const ATTR_GEN_AI_AGENT_INVOCATION_ROOT = "gen_ai.agent.invocation.root";
 // No registry release defines a cost attribute; extension-specific, all dialects.
 export const ATTR_GEN_AI_COST_USD = "gen_ai.usage.cost_usd";
@@ -151,6 +152,7 @@ export const METRIC_GEN_AI_INFERENCE_DURATION = "gen_ai.client.inference.duratio
 export const METRIC_GEN_AI_INFERENCE_INPUT_TOKENS = "gen_ai.client.inference.operation.input_tokens";
 export const METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS = "gen_ai.client.inference.operation.output_tokens";
 export const METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK = "gen_ai.client.inference.time_to_first_chunk";
+export const METRIC_GEN_AI_INFERENCE_TIME_PER_OUTPUT_CHUNK = "gen_ai.client.inference.time_per_output_chunk";
 export const METRIC_GEN_AI_INFERENCE_USAGE_INPUT_TOKENS = "gen_ai.client.inference.usage.input_tokens";
 export const METRIC_GEN_AI_INFERENCE_USAGE_OUTPUT_TOKENS = "gen_ai.client.inference.usage.output_tokens";
 export const METRIC_GEN_AI_INFERENCE_USAGE_CACHE_READ_INPUT_TOKENS = "gen_ai.client.inference.usage.cache_read.input_tokens";
@@ -224,6 +226,26 @@ export function clampAttr(value: unknown): string {
   let end = MAX_ATTR_BYTES - Buffer.byteLength(TRUNC_SUFFIX, "utf8");
   while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end--; // back over continuations
   return `${buf.subarray(0, end).toString("utf8")}${TRUNC_SUFFIX}`;
+}
+
+/**
+ * Convert a value into an OTel AnyValue for structured attributes: plain
+ * objects and arrays are kept, strings are clamped, undefined properties are
+ * dropped. Used by the genai-0.1.0 dialect for JSON-schema attributes.
+ */
+export function structuredAttr(value: unknown): unknown {
+  if (typeof value === "string") return clampAttr(value);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (Array.isArray(value)) return value.map(structuredAttr);
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      out[key] = structuredAttr(entry);
+    }
+    return out;
+  }
+  return clampAttr(value);
 }
 
 const SAFE_STRINGIFY_REPLACER = (_k: string, v: unknown): unknown => {

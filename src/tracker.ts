@@ -62,6 +62,7 @@ import {
   ATTR_GEN_AI_RESPONSE_MODEL,
   ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
   ATTR_GEN_AI_SYSTEM,
+  ATTR_GEN_AI_SYSTEM_INSTRUCTIONS,
   ATTR_GEN_AI_SYSTEM_PROMPT_HASH,
   ATTR_GEN_AI_TOKEN_MODALITY,
   ATTR_GEN_AI_TOKEN_TYPE,
@@ -102,10 +103,11 @@ import {
   SPAN_TURN,
   fingerprint,
   spanToolName,
+  structuredAttr,
   type ContentCapture,
 } from "./attrs.js";
 import type { Metrics } from "./metrics.js";
-import type { SemconvDialect } from "./config.js";
+import { DEFAULT_SEMCONV, type SemconvDialect } from "./config.js";
 
 export interface TrackerOptions {
   tracer: Tracer;
@@ -197,6 +199,8 @@ export class SpanTracker {
     inputMessages: Array<Record<string, unknown>>;
     firstTokenSeen?: boolean;
     completionRecorded?: boolean;
+    lastChunkNs?: bigint;
+    chunkCount: number;
   }) | null = null;
   private tools = new Map<string, ToolSlot>();
 
@@ -210,6 +214,7 @@ export class SpanTracker {
   private interactionModel: string | undefined = undefined;
   /** Set once a compaction runs; genai-0.1 stamps gen_ai.conversation.compacted on later LLM spans. */
   private compacted = false;
+  private systemInstructions: string | undefined = undefined;
   /** Session-lifetime turn total (never reset until endSession). */
   private sessionTurnCount = 0;
   /** Session-lifetime tool total (never reset until endSession). */
@@ -228,7 +233,7 @@ export class SpanTracker {
 
   constructor(opts: TrackerOptions) {
     this.opts = opts;
-    this.semconv = opts.semconv ?? "1.43";
+    this.semconv = opts.semconv ?? DEFAULT_SEMCONV;
     this.now = opts.now ?? (() => Date.now());
     this.orphanTtlMs = opts.orphanTtlMs ?? 30 * 60 * 1000;
     this.setTimer = opts.setTimer ?? defaultSetTimer;
@@ -381,8 +386,14 @@ export class SpanTracker {
         Object.assign(attrs, prefixKeys("pi.user_prompt", fingerprint(prompt)));
       }
     }
+    if (this.semconv === "genai-0.1.0") {
+      attrs[ATTR_GEN_AI_OPERATION_NAME] = "invoke_agent";
+      attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+      attrs[ATTR_GEN_AI_AGENT_INVOCATION_ROOT] = true;
+    }
     const parent = this.session?.ctx ?? otelContext.active();
-    const span = this.opts.tracer.startSpan(SPAN_INTERACTION, { attributes: attrs }, parent);
+    const interactionName = this.semconv === "genai-0.1.0" ? `invoke_agent ${GEN_AI_SYSTEM}` : SPAN_INTERACTION;
+    const span = this.opts.tracer.startSpan(interactionName, { attributes: attrs }, parent);
     this.interaction = { span, ctx: trace.setSpan(parent, span) };
     this.interactionStartMs = this.now();
     if (origin === "user") {
@@ -417,7 +428,7 @@ export class SpanTracker {
 
   /** genai-0.1 agent invocation metrics for one interaction. */
   private recordAgentMetrics(opts: { reason?: string; cancelled?: boolean; error?: unknown }): void {
-    if (this.semconv !== "genai-0.1") return;
+    if (this.semconv !== "genai-0.1.0") return;
     const m = this.opts.metrics();
     if (!m || this.interactionStartMs <= 0) return;
     const base = this.commonAttrs();
@@ -489,16 +500,21 @@ export class SpanTracker {
     if (requestModel) attrs[ATTR_GEN_AI_REQUEST_MODEL] = requestModel;
     // pi always consumes assistant responses as a stream; registry-defined
     // from semantic-conventions 1.43.
-    if (this.semconv === "1.43" || this.semconv === "genai-0.1") {
+    if (this.semconv === "1.43" || this.semconv === "genai-0.1.0") {
       attrs[ATTR_GEN_AI_REQUEST_STREAM] = true;
     }
-    if (this.semconv === "genai-0.1" && this.compacted) {
+    if (this.semconv === "genai-0.1.0" && this.compacted) {
       attrs[ATTR_GEN_AI_CONVERSATION_COMPACTED] = true;
     }
     this.interactionLlmCount++;
     if (requestModel) this.interactionModel = requestModel;
+    if (this.semconv === "genai-0.1.0" && this.shouldCapturePrompt() && this.systemInstructions !== undefined) {
+      attrs[ATTR_GEN_AI_SYSTEM_INSTRUCTIONS] = structuredAttr([{ type: "text", content: this.systemInstructions }]);
+    }
+    const llmName =
+      this.semconv === "genai-0.1.0" ? (requestModel ? `chat ${requestModel}` : "chat") : SPAN_LLM_REQUEST;
     const span = this.opts.tracer.startSpan(
-      SPAN_LLM_REQUEST,
+      llmName,
       { kind: SpanKind.CLIENT, attributes: attrs },
       parent,
     );
@@ -512,15 +528,18 @@ export class SpanTracker {
       attempts: 0,
       failedAttempts: 0,
       inputMessages: [],
+      chunkCount: 0,
     };
     // Drain any user/tool messages that arrived before the LLM span opened.
     this.flushPendingInput();
   }
 
-  noteFirstToken(message: { role?: string }): void {
-    if (!this.llm || message.role !== "assistant" || this.llm.firstTokenSeen) return;
+  noteFirstToken(message: { role?: string }): boolean {
+    if (!this.llm || message.role !== "assistant" || this.llm.firstTokenSeen) return false;
     this.llm.firstTokenSeen = true;
-    const elapsedSec = Number(process.hrtime.bigint() - this.llm.startNs) / 1e9;
+    this.llm.lastChunkNs = process.hrtime.bigint();
+    this.llm.chunkCount = 1;
+    const elapsedSec = Number(this.llm.lastChunkNs - this.llm.startNs) / 1e9;
     const base = this.metricAttrs();
     if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
     if (this.llm.providerSystem) base[this.providerNameKey()] = this.llm.providerSystem;
@@ -528,9 +547,27 @@ export class SpanTracker {
       this.opts.metrics()?.timeToFirstToken.record(elapsedSec, base);
     } catch { /* best-effort */ }
     // Registry attribute (1.43 and genai-0.1, seconds) alongside the metric.
-    if (this.semconv === "1.43" || this.semconv === "genai-0.1") {
+    if (this.semconv === "1.43" || this.semconv === "genai-0.1.0") {
       this.llm.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
+    return true;
+  }
+
+  /** Record the gap from the previous output chunk to this one (genai-0.1.0). */
+  noteChunk(): void {
+    if (this.semconv !== "genai-0.1.0" || !this.llm || this.llm.chunkCount === 0) return;
+    const now = process.hrtime.bigint();
+    const previous = this.llm.lastChunkNs;
+    this.llm.lastChunkNs = now;
+    this.llm.chunkCount++;
+    if (previous === undefined) return;
+    const deltaSec = Number(now - previous) / 1e9;
+    const base = this.metricAttrs();
+    if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
+    if (this.llm.providerSystem) base[this.providerNameKey()] = this.llm.providerSystem;
+    try {
+      this.opts.metrics()?.timePerOutputChunk?.record(Math.max(0, deltaSec), base);
+    } catch { /* best-effort */ }
   }
 
   noteLlmComplete(message: { role?: string }): void {
@@ -546,6 +583,7 @@ export class SpanTracker {
   }
 
   noteSystemPrompt(prompt: string): void {
+    this.systemInstructions = prompt;
     const hash = hashPrompt(prompt);
     if (!hash) return;
     const target = this.interaction?.span ?? this.session?.span;
@@ -716,7 +754,7 @@ export class SpanTracker {
    * names (cache_read, cache_creation for a provider-managed write,
    * reasoning.output_tokens). */
   private usageKeys(): { cacheRead: string; cacheWrite: string; reasoning: string } {
-    if (this.semconv === "genai-0.1") {
+    if (this.semconv === "genai-0.1.0") {
       return {
         cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
         cacheWrite: ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
@@ -774,12 +812,12 @@ export class SpanTracker {
     if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
     if (this.llm.responseModel) base[ATTR_GEN_AI_RESPONSE_MODEL] = this.llm.responseModel;
     if (this.llm.providerSystem) base[this.providerNameKey()] = this.llm.providerSystem;
-    if (this.semconv === "genai-0.1" && this.llm.lastErrorType) {
+    if (this.semconv === "genai-0.1.0" && this.llm.lastErrorType) {
       base[ATTR_ERROR_TYPE] = this.llm.lastErrorType;
     }
     try {
       m.opDuration.record(elapsedSec, base);
-      if (this.semconv === "genai-0.1") {
+      if (this.semconv === "genai-0.1.0") {
         const known = (value: number | undefined): value is number =>
           typeof value === "number" && Number.isFinite(value);
         const positive = (value: number | undefined): value is number => known(value) && value > 0;
@@ -837,19 +875,34 @@ export class SpanTracker {
           finish_reason: finish,
         });
       }
-      // Aspire-style JSON message attributes (read by 9.x AI panel and others).
+      // Message attributes: structured AnyValue in genai-0.1.0, JSON string in older dialects.
+      const structured = this.semconv === "genai-0.1.0";
       if (this.llm.inputMessages.length > 0) {
-        this.llm.span.setAttribute(ATTR_GEN_AI_INPUT_MESSAGES, clampAttr(this.llm.inputMessages));
+        this.llm.span.setAttribute(
+          ATTR_GEN_AI_INPUT_MESSAGES,
+          structured ? structuredAttr(this.llm.inputMessages) : clampAttr(this.llm.inputMessages),
+        );
       }
       const outputParts: Array<Record<string, unknown>> = [];
       if (text) outputParts.push({ type: "text", content: text });
-      for (const tc of toolCalls) {
-        outputParts.push({ type: "tool_call", id: tc.id, name: tc.function.name, arguments: tc.function.arguments });
+      if (structured) {
+        for (const p of m.content) {
+          if (p.type !== "toolCall") continue;
+          outputParts.push({ type: "tool_call", id: p.id, name: p.name, arguments: structuredAttr(p.arguments ?? {}) });
+        }
+        this.llm.span.setAttribute(
+          ATTR_GEN_AI_OUTPUT_MESSAGES,
+          structuredAttr([{ role: "assistant", parts: outputParts }]),
+        );
+      } else {
+        for (const tc of toolCalls) {
+          outputParts.push({ type: "tool_call", id: tc.id, name: tc.function.name, arguments: tc.function.arguments });
+        }
+        this.llm.span.setAttribute(
+          ATTR_GEN_AI_OUTPUT_MESSAGES,
+          clampAttr([{ role: "assistant", parts: outputParts, finish_reason: m.stopReason ?? "stop" }]),
+        );
       }
-      this.llm.span.setAttribute(
-        ATTR_GEN_AI_OUTPUT_MESSAGES,
-        clampAttr([{ role: "assistant", parts: outputParts, finish_reason: m.stopReason ?? "stop" }]),
-      );
     }
   }
 
@@ -860,7 +913,8 @@ export class SpanTracker {
     attrs[ATTR_GEN_AI_TOOL_NAME] = toolName;
     attrs[ATTR_GEN_AI_TOOL_CALL_ID] = toolCallId;
     if (this.shouldCaptureToolContent() && input !== undefined) {
-      attrs[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] = clampAttr(input);
+      attrs[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] =
+        this.semconv === "genai-0.1.0" ? structuredAttr(input) : clampAttr(input);
     }
     const spanOptions: { attributes: Attributes; links?: Array<{ context: SpanContext }> } = { attributes: attrs };
     if (this.llm) {
@@ -873,7 +927,8 @@ export class SpanTracker {
         spanOptions.links = [{ context: ctx }];
       }
     }
-    const span = this.opts.tracer.startSpan(spanToolName(toolName), spanOptions, parent);
+    const toolSpanName = this.semconv === "genai-0.1.0" ? `execute_tool ${toolName}` : spanToolName(toolName);
+    const span = this.opts.tracer.startSpan(toolSpanName, spanOptions, parent);
     this.tools.set(toolCallId, {
       span,
       ctx: trace.setSpan(parent, span),
@@ -891,7 +946,10 @@ export class SpanTracker {
     this.tools.delete(toolCallId);
     slot.span.setAttribute(ATTR_PI_TOOL_IS_ERROR, isError);
     if (this.shouldCaptureToolContent() && result !== undefined) {
-      slot.span.setAttribute(ATTR_GEN_AI_TOOL_CALL_RESULT, clampAttr(result));
+      slot.span.setAttribute(
+        ATTR_GEN_AI_TOOL_CALL_RESULT,
+        this.semconv === "genai-0.1.0" ? structuredAttr(result) : clampAttr(result),
+      );
     }
     const elapsedMs = Number(process.hrtime.bigint() - slot.startNs) / 1e6;
     slot.span.setAttribute("pi.tool.duration_ms", elapsedMs);
@@ -906,7 +964,7 @@ export class SpanTracker {
       if (isError) attrs[ATTR_ERROR_TYPE] = "tool_error";
       const m = this.opts.metrics();
       m?.toolCalls.add(1, attrs);
-      if (this.semconv === "genai-0.1") {
+      if (this.semconv === "genai-0.1.0") {
         m?.toolDuration?.record(elapsedMs / 1000, {
           ...attrs,
           [ATTR_GEN_AI_AGENT_NAME]: GEN_AI_SYSTEM,
@@ -998,7 +1056,7 @@ export class SpanTracker {
   /** Base metric attributes; genai-0.1 requires operation and agent names. */
   private metricAttrs(): Attributes {
     const attrs = this.commonAttrs();
-    if (this.semconv === "genai-0.1") {
+    if (this.semconv === "genai-0.1.0") {
       attrs[ATTR_GEN_AI_OPERATION_NAME] = OP_NAME_CHAT;
       attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
     }

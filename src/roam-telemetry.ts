@@ -43,7 +43,7 @@ import {
 } from "@opentelemetry/sdk-metrics";
 import {
   AlwaysOffSampler,
-  BasicTracerProvider,
+  TracerProvider,
   BatchSpanProcessor,
   ConsoleSpanExporter,
   ParentBasedSampler,
@@ -52,13 +52,14 @@ import {
   type Sampler,
   type SpanExporter,
   type SpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+} from "@opentelemetry/sdk-trace";
 import {
   METRIC_COMPACTION_COUNT,
   METRIC_GEN_AI_EXECUTE_TOOL_DURATION,
   METRIC_GEN_AI_INFERENCE_DURATION,
   METRIC_GEN_AI_INFERENCE_INPUT_TOKENS,
   METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_TIME_PER_OUTPUT_CHUNK,
   METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK,
   METRIC_GEN_AI_INFERENCE_USAGE_CACHE_READ_INPUT_TOKENS,
   METRIC_GEN_AI_INFERENCE_USAGE_CACHE_WRITE_INPUT_TOKENS,
@@ -110,11 +111,11 @@ export function buildRoamTelemetry(cfg: ResolvedConfig, version: string): RoamTe
     ...cfg.resourceAttributes,
   });
 
-  let traceProvider: BasicTracerProvider | undefined;
+  let traceProvider: TracerProvider | undefined;
   if (cfg.enabled && cfg.traces.enabled) {
     const processors = traceProcessors(cfg);
     if (processors.length > 0) {
-      traceProvider = new BasicTracerProvider({
+      traceProvider = new TracerProvider({
         resource,
         sampler: buildSampler(cfg),
         spanProcessors: processors,
@@ -207,7 +208,7 @@ export function buildRoamTelemetry(cfg: ResolvedConfig, version: string): RoamTe
 
 function createTraceMetrics(provider: ApiMeterProvider, version: string, semconv: ResolvedConfig["semconv"]): TraceMetrics {
   const meter = provider.getMeter("pi-otel", version);
-  const genai01 = semconv === "genai-0.1";
+  const genai01 = semconv === "genai-0.1.0";
   const ttftName = genai01
     ? METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK
     : semconv === "1.43"
@@ -252,6 +253,10 @@ function createTraceMetrics(provider: ApiMeterProvider, version: string, semconv
     }),
   };
   if (genai01) {
+    metrics.timePerOutputChunk = meter.createHistogram(METRIC_GEN_AI_INFERENCE_TIME_PER_OUTPUT_CHUNK, {
+      description: "Time between streamed output chunks after the first",
+      unit: "s",
+    });
     metrics.inputTokenUsage = meter.createHistogram(METRIC_GEN_AI_INFERENCE_INPUT_TOKENS, {
       description: "Input tokens per inference operation",
       unit: "{token}",
@@ -310,10 +315,10 @@ function traceProcessors(cfg: ResolvedConfig): SpanProcessor[] {
   for (const token of cfg.tracesExporters) {
     if (token === "none") continue;
     if (token === "console") {
-      processors.push(new SimpleSpanProcessor(new ConsoleSpanExporter()));
+      processors.push(new SimpleSpanProcessor({ exporter: new ConsoleSpanExporter() }));
     } else if (token === "otlp") {
       processors.push(
-        new BatchSpanProcessor(traceExporter(cfg), {
+        new BatchSpanProcessor({ exporter: traceExporter(cfg),
           scheduledDelayMillis: cfg.tracesExportInterval,
           maxQueueSize: cfg.tracesMaxQueueSize,
           maxExportBatchSize: cfg.tracesMaxExportBatchSize,

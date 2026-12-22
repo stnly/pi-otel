@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Attributes } from "@opentelemetry/api";
 import type { Logger, LogRecord } from "@opentelemetry/api-logs";
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { TracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import {
   ATTR_GEN_AI_PROVIDER_NAME,
   ATTR_GEN_AI_REQUEST_MODEL,
@@ -22,9 +22,9 @@ interface MetricRecord {
   attrs: Attributes;
 }
 
-function setup(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1" = "1.43") {
+function setup(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1.0" = "1.43", captureContent: "metadata_only" | "full" = "metadata_only") {
   const exporter = new InMemorySpanExporter();
-  const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
   const tracer = provider.getTracer("pi-otel-test");
   const records: MetricRecord[] = [];
   const instrument = (name: string) => ({
@@ -34,6 +34,7 @@ function setup(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1" = "1.43") {
   const metrics = {
     opDuration: instrument("opDuration"),
     timeToFirstToken: instrument("timeToFirstToken"),
+    timePerOutputChunk: instrument("timePerOutputChunk"),
     timeToCompletion: instrument("timeToCompletion"),
     tokenUsage: instrument("tokenUsage"),
     inputTokenUsage: instrument("inputTokenUsage"),
@@ -67,6 +68,7 @@ function setup(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1" = "1.43") {
     metrics,
     logger,
     semconv,
+    captureContent,
     sessionId: "session-1",
     cwd: "/work",
   });
@@ -227,13 +229,23 @@ test("llm errors log and aborted responses bump cancellations", async () => {
 
 
 test("genai-0.1 dialect records v0.1.0 attributes and metrics", async () => {
-  const { handlers, api, records, exporter, close } = setup("genai-0.1");
+  const { handlers, api, records, exporter, close } = setup("genai-0.1.0", "full");
   try {
+    const stream = { push: (_event: unknown) => {}, result: async () => undefined };
+    (api as { models?: unknown }).models = { streamSimple: () => stream };
     handlers.session.start();
     handlers.compaction.beforeCompact({ reason: "threshold" }, api);
-    handlers.generation.beforeRequest({ messages: [{ role: "user" }] }, api);
+    handlers.generation.beforeRequest({ messages: [{ role: "user", content: "hello" }] }, api);
+    (api as { models?: { streamSimple?: (...args: unknown[]) => unknown } }).models?.streamSimple?.(
+      { id: "m1", provider: "p1" },
+      {},
+      {},
+    );
     handlers.generation.beforeProviderRequest({ model: { id: "m1", provider: "p1" } }, api);
-    handlers.tool.beforeTool({ id: "c1", name: "read", arguments: {} }, api);
+    stream.push({ type: "start", partial: {} });
+    stream.push({ type: "text_start", contentIndex: 0, partial: {} });
+    stream.push({ type: "text_delta", contentIndex: 0, delta: "a", partial: {} });
+    handlers.tool.beforeTool({ id: "c1", name: "read", arguments: { path: "/x" } }, api);
     handlers.tool.afterTool({ id: "c1", name: "read", arguments: {} }, { isError: false }, api);
     handlers.generation.afterResponse(
       {
@@ -247,8 +259,10 @@ test("genai-0.1 dialect records v0.1.0 attributes and metrics", async () => {
     );
     handlers.endConversation("conv-1");
 
-    const llm = exporter.getFinishedSpans().find((span) => span.name === "pi.llm_request");
+    const finished = exporter.getFinishedSpans();
+    const llm = finished.find((span) => span.name === "chat");
     assert.ok(llm);
+    assert.ok(Array.isArray(llm.attributes["gen_ai.input.messages"]), "structured input messages");
     assert.equal(llm.attributes["gen_ai.conversation.compacted"], true);
     assert.equal(llm.attributes["gen_ai.request.stream"], true);
     assert.equal(llm.attributes["gen_ai.usage.cache_write.input_tokens"], 3);
@@ -269,6 +283,11 @@ test("genai-0.1 dialect records v0.1.0 attributes and metrics", async () => {
     assert.equal(by("usageReasoningOutputTokens")[0]?.attrs["gen_ai.token.modality"], undefined);
     assert.ok((by("toolDuration")[0]?.value ?? -1) >= 0);
     assert.equal(by("toolDuration")[0]?.attrs["gen_ai.tool.name"], "read");
+    assert.equal(by("timePerOutputChunk").length, 1);
+    assert.equal(by("timePerOutputChunk")[0]?.attrs["gen_ai.operation.name"], "chat");
+    const toolSpan = finished.find((span) => span.name === "execute_tool read");
+    assert.ok(toolSpan);
+    assert.deepEqual(toolSpan.attributes["gen_ai.tool.call.arguments"], { path: "/x" });
     assert.equal(by("agentDuration").length, 1);
     assert.equal(by("agentDuration")[0]?.attrs["gen_ai.operation.name"], "invoke_agent");
     assert.equal(by("agentInferenceCalls")[0]?.value, 1);

@@ -42,7 +42,7 @@ import {
   SPAN_TURN,
   SPAN_LLM_REQUEST,
 } from "../src/attrs.ts";
-import { BasicTracerProvider, BatchSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { TracerProvider, BatchSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { SpanTracker } from "../src/tracker.ts";
 import { makeHarness, asstMsg, recordingMetricsOf, RecordingMetrics, type Harness } from "./helpers.ts";
@@ -610,6 +610,7 @@ describe("tool spans", () => {
     const tracker = new SpanTracker({
       tracer: noopTracer,
       captureContent: "full",
+      semconv: "1.43",
       sessionId: () => "s",
       sessionFile: () => "/tmp/s.jsonl",
       cwd: "/test",
@@ -936,9 +937,9 @@ describe("defensive behavior", () => {
 
   test("metrics failures never throw (best-effort)", async () => {
     const spanExporter = new InMemorySpanExporter();
-    const provider = new BasicTracerProvider({
+    const provider = new TracerProvider({
       resource: resourceFromAttributes({ "service.name": "pi-test" }),
-      spanProcessors: [new BatchSpanProcessor(spanExporter)],
+      spanProcessors: [new BatchSpanProcessor({ exporter: spanExporter })],
     });
     const throwingMetrics = {
       ...recordingMetricsOf(new RecordingMetrics()),
@@ -947,6 +948,7 @@ describe("defensive behavior", () => {
     const tracker = new SpanTracker({
       tracer: provider.getTracer("pi-otel-test", "0.0.0"),
       captureContent: "full",
+      semconv: "1.43",
       sessionId: () => "test-session",
       sessionFile: () => "/tmp/test.jsonl",
       cwd: "/test",
@@ -1229,15 +1231,16 @@ describe("orphan sweep", () => {
     let now = 1_700_000_000_000;
     let tick: () => void = () => {};
     const exporter = new InMemorySpanExporter();
-    const provider = new BasicTracerProvider({
+    const provider = new TracerProvider({
       resource: resourceFromAttributes({ "service.name": "pi-test" }),
-      spanProcessors: [new BatchSpanProcessor(exporter)],
+      spanProcessors: [new BatchSpanProcessor({ exporter })],
     });
     const tracer = provider.getTracer("pi-otel-test", "0.0.0");
     const rec = new RecordingMetrics();
     const tracker = new SpanTracker({
       tracer,
       captureContent: "full",
+      semconv: "1.43",
       sessionId: () => "sweep-test",
       sessionFile: () => "/tmp/sweep.jsonl",
       cwd: "/test",
@@ -1596,13 +1599,15 @@ describe("semconv dialect", () => {
 
 describe("genai-0.1 dialect", () => {
   test("writes v0.1.0 attributes and metrics", async () => {
-    const hx = makeHarness({ captureContent: "full", semconv: "genai-0.1" });
+    const hx = makeHarness({ captureContent: "full", semconv: "genai-0.1.0" });
     hx.tracker.startSession();
     hx.tracker.startInteraction("p");
+    hx.tracker.noteSystemPrompt("you are pi");
     hx.tracker.startTurn(0);
     hx.tracker.startLlm("m", "anthropic");
     hx.tracker.noteUserInput("p");
     hx.tracker.noteFirstToken({ role: "assistant" });
+    hx.tracker.noteChunk();
     hx.tracker.startTool("tc1", "read", { path: "/x" });
     hx.tracker.endTool("tc1", false, { output: "ok" });
     hx.tracker.completeLlm(
@@ -1612,7 +1617,20 @@ describe("genai-0.1 dialect", () => {
     hx.tracker.endInteraction();
     hx.tracker.endSession();
     await hx.flush();
-    const a = hx.span(SPAN_LLM_REQUEST).attributes;
+    const llmSpan = hx.span("chat m");
+    const a = llmSpan.attributes;
+    assert.ok(Array.isArray(a["gen_ai.input.messages"]), "structured input messages");
+    assert.ok(Array.isArray(a["gen_ai.output.messages"]), "structured output messages");
+    const outputMessages = a["gen_ai.output.messages"] as Array<{ role: string; parts: unknown[]; finish_reason?: unknown }>;
+    assert.equal(outputMessages[0]?.role, "assistant");
+    assert.equal(outputMessages[0]?.finish_reason, undefined, "finish_reason lives in gen_ai.response.finish_reasons");
+    assert.ok(Array.isArray(a["gen_ai.system_instructions"]), "structured system instructions");
+    assert.deepEqual(a["gen_ai.tool.call.arguments"], undefined, "tool args live on the tool span");
+    const toolSpan = hx.span("execute_tool read");
+    assert.deepEqual(toolSpan.attributes["gen_ai.tool.call.arguments"], { path: "/x" });
+    assert.deepEqual(toolSpan.attributes["gen_ai.tool.call.result"], { output: "ok" });
+    assert.ok(hx.span("invoke_agent pi"));
+    assert.equal(hx.metrics.histograms["timePerOutputChunk"]?.length, 1);
     assert.equal(a["gen_ai.usage.cache_write.input_tokens"], 3, "cache_write input tokens");
     assert.equal(a["gen_ai.usage.cache_creation.input_tokens"], undefined, "no cache_creation key");
     assert.equal(a["gen_ai.request.stream"], true);
@@ -1641,7 +1659,7 @@ describe("genai-0.1 dialect", () => {
   });
 
   test("marks the next LLM span after compaction", async () => {
-    const hx = makeHarness({ semconv: "genai-0.1" });
+    const hx = makeHarness({ semconv: "genai-0.1.0" });
     hx.tracker.startSession();
     hx.tracker.startInteraction("p");
     hx.tracker.startTurn(0);
@@ -1652,6 +1670,6 @@ describe("genai-0.1 dialect", () => {
     hx.tracker.endInteraction();
     hx.tracker.endSession();
     await hx.flush();
-    assert.equal(hx.span(SPAN_LLM_REQUEST).attributes["gen_ai.conversation.compacted"], true);
+    assert.equal(hx.span("chat m").attributes["gen_ai.conversation.compacted"], true);
   });
 });

@@ -372,7 +372,8 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("message_update", async (event, _ctx) => {
-    tracker?.noteFirstToken(event.message);
+    const first = tracker?.noteFirstToken(event.message) ?? false;
+    if (!first) tracker?.noteChunk();
   });
 
   pi.on("message_end", async (event, _ctx) => {

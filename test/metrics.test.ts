@@ -45,12 +45,13 @@ describe("createMetrics instrument names", () => {
 
   test("genai-0.1 uses the v0.1.0 inference, tool and agent metrics", () => {
     const p = new RecordingMeterProvider();
-    createMetrics(p, "genai-0.1");
+    createMetrics(p, "genai-0.1.0");
     for (const name of [
       "gen_ai.client.inference.duration",
       "gen_ai.client.inference.operation.input_tokens",
       "gen_ai.client.inference.operation.output_tokens",
       "gen_ai.client.inference.time_to_first_chunk",
+      "gen_ai.client.inference.time_per_output_chunk",
       "gen_ai.execute_tool.duration",
       "gen_ai.invoke_agent.duration",
       "gen_ai.invoke_agent.inference_calls",

@@ -3,7 +3,7 @@
  * inspect the spans/metrics/logs that would otherwise be shipped over OTLP.
  */
 
-import { BasicTracerProvider, BatchSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { TracerProvider, BatchSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { SpanKind, type Tracer } from "@opentelemetry/api";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
@@ -51,6 +51,7 @@ export function recordingMetricsOf(r: RecordingMetrics): Metrics {
   return {
     opDuration: r.histogram("op"),
     timeToFirstToken: r.histogram("ttft"),
+    timePerOutputChunk: r.histogram("timePerOutputChunk"),
     timeToCompletion: r.histogram("completion"),
     tokenUsage: r.histogram("tokens"),
     inputTokenUsage: r.histogram("inputTokens"),
@@ -117,15 +118,15 @@ export function harnessConfig(overrides: Partial<ResolvedConfig> = {}): Resolved
 }
 
 export function makeHarness(
-  opts: { captureContent?: "metadata_only" | "no_tool_content" | "full"; semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1" } = {},
+  opts: { captureContent?: "metadata_only" | "no_tool_content" | "full"; semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1.0" } = {},
 ): Harness {
   const captureContent = opts.captureContent ?? "full";
 
   const spanExporter = new InMemorySpanExporter();
   const resource = resourceFromAttributes({ [ATTR_SERVICE_NAME]: "pi-test" });
-  const provider = new BasicTracerProvider({
+  const provider = new TracerProvider({
     resource,
-    spanProcessors: [new BatchSpanProcessor(spanExporter)],
+    spanProcessors: [new BatchSpanProcessor({ exporter: spanExporter })],
   });
   const tracer = provider.getTracer("pi-otel-test", "0.0.0");
   const metrics = new RecordingMetrics();

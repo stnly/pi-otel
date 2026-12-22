@@ -72,8 +72,10 @@ import {
   SPAN_LLM_REQUEST,
   clampAttr,
   spanToolName,
+  structuredAttr,
   type ContentCapture,
 } from "./attrs.js";
+import { DEFAULT_SEMCONV } from "./config.js";
 
 /** Not exported by the semconv package this repo pins. */
 const ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id";
@@ -82,6 +84,7 @@ const ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id";
 export interface TraceMetrics {
   opDuration: Histogram;
   timeToFirstToken: Histogram;
+  timePerOutputChunk?: Histogram;
   timeToCompletion: Histogram;
   tokenUsage?: Histogram;
   inputTokenUsage?: Histogram;
@@ -108,7 +111,7 @@ export interface TraceCoreOptions {
   /** Default `metadata_only`. `full` ships prompts, completions, and tool payloads. */
   captureContent?: ContentCapture;
   /** `1.43` uses the registry cache and reasoning attribute names. */
-  semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1";
+  semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1.0";
   /** Optional metric instruments. Without them no metrics are recorded. */
   metrics?: TraceMetrics | null;
   /** Optional logger for `pi.*` lifecycle events. Without it no logs are emitted. */
@@ -193,6 +196,7 @@ interface StreamRecord {
   readonly model?: string;
   seen: boolean;
   confirmed: boolean;
+  lastChunkAt?: number;
   request?: PendingRequest;
 }
 
@@ -215,8 +219,8 @@ export function conversationTraceId(conversationId: string): string {
   return createHash("sha256").update(`pi-otel:${conversationId}`).digest("hex").slice(0, 32);
 }
 
-function usageKeys(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1") {
-  if (semconv === "genai-0.1") {
+function usageKeys(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1.0") {
+  if (semconv === "genai-0.1.0") {
     return {
       cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
       cacheWrite: ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
@@ -237,6 +241,46 @@ function usageKeys(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1") {
   };
 }
 
+function structuredInputMessages(messages: readonly unknown[]): unknown[] {
+  return messages.map((raw) => {
+    const message = raw as {
+      role?: unknown;
+      content?: unknown;
+      toolCallId?: unknown;
+      toolName?: unknown;
+    };
+    const role = typeof message.role === "string" ? message.role : "user";
+    const parts: unknown[] = [];
+    if (typeof message.content === "string") {
+      parts.push({ type: "text", content: message.content });
+    } else if (Array.isArray(message.content)) {
+      for (const block of message.content as Array<Record<string, unknown>>) {
+        if (block?.type === "text" && typeof block.text === "string") {
+          parts.push({ type: "text", content: block.text });
+        } else if (block?.type === "toolCall") {
+          parts.push({
+            type: "tool_call",
+            id: block.id,
+            name: block.name,
+            arguments: structuredAttr(block.arguments ?? {}),
+          });
+        }
+      }
+    }
+    if (role === "tool") {
+      const response = parts.map((part) => {
+        const p = part as { content?: unknown };
+        return typeof p.content === "string" ? p.content : JSON.stringify(part);
+      }).join("");
+      return {
+        role: "tool",
+        parts: [{ type: "tool_call_response", id: message.toolCallId, name: message.toolName, response }],
+      };
+    }
+    return { role, parts };
+  });
+}
+
 function textOf(message: TraceAssistantMessage): string {
   return message.content
     .flatMap((block) => (block.type === "text" && typeof block.text === "string" ? [block.text] : []))
@@ -255,7 +299,7 @@ function spanContextFor(conversationId: string): SpanContext {
 
 export interface TraceHandlers {
   readonly generation: {
-    beforeRequest(request: { readonly messages: readonly { readonly role?: unknown }[] }, api: TraceHookApi): undefined;
+    beforeRequest(request: { readonly messages: readonly { readonly role?: unknown; readonly content?: unknown }[] }, api: TraceHookApi): undefined;
     beforeProviderRequest(request: { readonly model: TraceModelRef }, api: TraceHookApi): undefined;
     afterResponse(message: TraceAssistantMessage, api: TraceHookApi): undefined;
   };
@@ -277,7 +321,7 @@ export interface TraceHandlers {
 /** Builds the Durable hook handlers over one tracer (and optional metrics/logger). */
 export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
   const capture = options.captureContent ?? "metadata_only";
-  const semconv = options.semconv ?? "1.43";
+  const semconv = options.semconv ?? DEFAULT_SEMCONV;
   const capturePrompt = capture !== "metadata_only";
   const captureTools = capture === "full";
   const keys = usageKeys(semconv);
@@ -324,7 +368,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
 
   /** genai-0.1 agent invocation metrics for one conversation. */
   const recordAgentInvocation = (conversationId: string, state: ConversationTrace): void => {
-    if (semconv !== "genai-0.1") return;
+    if (semconv !== "genai-0.1.0") return;
     const m = options.metrics;
     if (!m || state.startedAt === undefined) return;
     const base = commonAttrs(conversationId);
@@ -346,7 +390,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     if (request?.span === undefined) return;
     const elapsedSec = Math.max(0, (performance.now() - request.startedAt) / 1000);
     const attrs = commonAttrs(request.conversationId);
-    if (semconv === "genai-0.1") {
+    if (semconv === "genai-0.1.0") {
       attrs[ATTR_GEN_AI_OPERATION_NAME] = "chat";
       attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
     }
@@ -357,7 +401,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     } catch {
       /* best-effort */
     }
-    if (semconv === "1.43" || semconv === "genai-0.1") {
+    if (semconv === "1.43" || semconv === "genai-0.1.0") {
       request.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
   };
@@ -381,9 +425,28 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       removeOpenStream(record);
       return;
     }
-    if (record.seen || typeof type !== "string" || type === "start") return;
-    record.seen = true;
-    noteFirstToken(record);
+    if (typeof type !== "string" || type === "start") return;
+    const now = performance.now();
+    if (!record.seen) {
+      record.seen = true;
+      record.lastChunkAt = now;
+      noteFirstToken(record);
+      return;
+    }
+    if (semconv === "genai-0.1.0" && record.lastChunkAt !== undefined) {
+      const deltaSec = Math.max(0, (now - record.lastChunkAt) / 1000);
+      record.lastChunkAt = now;
+      const attrs = commonAttrs(record.request?.conversationId);
+      attrs[ATTR_GEN_AI_OPERATION_NAME] = "chat";
+      attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+      if (record.provider !== undefined) attrs[ATTR_GEN_AI_PROVIDER_NAME] = record.provider;
+      if (record.model !== undefined) attrs[ATTR_GEN_AI_REQUEST_MODEL] = record.model;
+      try {
+        options.metrics?.timePerOutputChunk?.record(deltaSec, attrs);
+      } catch {
+        /* best-effort */
+      }
+    }
   };
 
   const observeStream = (stream: unknown, model: TraceModelRef, pending: PendingRequest | undefined): void => {
@@ -478,15 +541,23 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         state.llm.get(taskId)?.span.end();
         const attributes: Attributes = { [ATTR_GEN_AI_OPERATION_NAME]: "chat" };
         if (capturePrompt && request.messages.length > 0) {
-          attributes[ATTR_GEN_AI_INPUT_MESSAGES] = clampAttr(request.messages);
+          attributes[ATTR_GEN_AI_INPUT_MESSAGES] =
+            semconv === "genai-0.1.0"
+              ? structuredAttr(structuredInputMessages(request.messages))
+              : clampAttr(request.messages);
         }
-        if (semconv === "1.43" || semconv === "genai-0.1") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
-        if (semconv === "genai-0.1") {
+        if (semconv === "1.43" || semconv === "genai-0.1.0") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
+        if (semconv === "genai-0.1.0") {
           if (state.compacted) attributes[ATTR_GEN_AI_CONVERSATION_COMPACTED] = true;
           state.startedAt ??= api.now?.() ?? Date.now();
           state.llmCalls += 1;
         }
-        const opened = start(conversationId, SPAN_LLM_REQUEST, attributes, SpanKind.CLIENT);
+        const opened = start(
+          conversationId,
+          semconv === "genai-0.1.0" ? "chat" : SPAN_LLM_REQUEST,
+          attributes,
+          SpanKind.CLIENT,
+        );
         opened.span.setAttribute("pi.durable.task_id", taskId);
         state.llm.set(taskId, opened);
 
@@ -584,7 +655,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         if (message.model) attrs[ATTR_GEN_AI_REQUEST_MODEL] = message.model;
         if (message.responseModel) attrs[ATTR_GEN_AI_RESPONSE_MODEL] = message.responseModel;
         if (message.provider) attrs[ATTR_GEN_AI_PROVIDER_NAME] = message.provider;
-        if (semconv === "genai-0.1") {
+        if (semconv === "genai-0.1.0") {
           attrs[ATTR_GEN_AI_OPERATION_NAME] = "chat";
           attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
           if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -601,12 +672,12 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
               m.timeToCompletion.record(elapsedSec, attrs);
             }
             const usage = message.usage;
-            if (semconv === "genai-0.1") {
+            if (semconv === "genai-0.1.0") {
               m.inputTokenUsage?.record(usage?.input ?? 0, attrs);
               m.outputTokenUsage?.record(usage?.output ?? 0, attrs);
             }
             if (usage) {
-              if (semconv === "genai-0.1") {
+              if (semconv === "genai-0.1.0") {
                 const known = (value: number | undefined): value is number =>
                   typeof value === "number" && Number.isFinite(value);
                 const positive = (value: number | undefined): value is number => known(value) && value > 0;
@@ -645,7 +716,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
             { "gen_ai.response.finish_reasons": message.stopReason },
           );
         }
-        finishLlm(opened.span, message, capturePrompt, keys);
+        finishLlm(opened.span, message, capturePrompt, keys, semconv === "genai-0.1.0");
         return undefined;
       },
     },
@@ -658,8 +729,12 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
           [ATTR_GEN_AI_TOOL_NAME]: call.name,
           [ATTR_GEN_AI_TOOL_CALL_ID]: call.id,
         };
-        if (captureTools) attributes[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] = clampAttr(call.arguments);
-        const opened = start(conversationId, spanToolName(call.name), attributes, SpanKind.INTERNAL);
+        if (captureTools) {
+          attributes[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] =
+            semconv === "genai-0.1.0" ? structuredAttr(call.arguments) : clampAttr(call.arguments);
+        }
+        const toolName = semconv === "genai-0.1.0" ? `execute_tool ${call.name}` : spanToolName(call.name);
+        const opened = start(conversationId, toolName, attributes, SpanKind.INTERNAL);
         if (state.lastLlm?.traceId && state.lastLlm.spanId) opened.span.addLink({ context: state.lastLlm });
         state.tools.set(call.id, opened.span);
         state.toolStarts.set(call.id, performance.now());
@@ -674,7 +749,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         const toolStartedAt = state.toolStarts.get(call.id);
         state.toolStarts.delete(call.id);
         state.toolCalls += 1;
-        finishTool(span, result, captureTools);
+        finishTool(span, result, captureTools, semconv === "genai-0.1.0");
 
         const attrs = commonAttrs(conversationId);
         attrs[ATTR_GEN_AI_TOOL_NAME] = call.name;
@@ -682,7 +757,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         try {
           const m = options.metrics;
           m?.toolCalls.add(1, attrs);
-          if (semconv === "genai-0.1" && toolStartedAt !== undefined) {
+          if (semconv === "genai-0.1.0" && toolStartedAt !== undefined) {
             m?.toolDuration?.record(Math.max(0, (performance.now() - toolStartedAt) / 1000), {
               ...attrs,
               [ATTR_GEN_AI_AGENT_NAME]: GEN_AI_SYSTEM,
@@ -772,6 +847,7 @@ function finishLlm(
   message: TraceAssistantMessage,
   capturePrompt: boolean,
   keys: { cacheRead: string; cacheWrite: string; reasoning: string },
+  structured: boolean,
 ): void {
   span.setAttribute(ATTR_GEN_AI_PROVIDER_NAME, message.provider);
   span.setAttribute(ATTR_GEN_AI_REQUEST_MODEL, message.model);
@@ -792,10 +868,17 @@ function finishLlm(
   }
   if (capturePrompt) {
     const text = textOf(message);
-    span.setAttribute(
-      ATTR_GEN_AI_OUTPUT_MESSAGES,
-      clampAttr([{ role: "assistant", parts: text ? [{ type: "text", content: text }] : [], finish_reason: message.stopReason }]),
-    );
+    if (structured) {
+      span.setAttribute(
+        ATTR_GEN_AI_OUTPUT_MESSAGES,
+        structuredAttr([{ role: "assistant", parts: text ? [{ type: "text", content: text }] : [] }]),
+      );
+    } else {
+      span.setAttribute(
+        ATTR_GEN_AI_OUTPUT_MESSAGES,
+        clampAttr([{ role: "assistant", parts: text ? [{ type: "text", content: text }] : [], finish_reason: message.stopReason }]),
+      );
+    }
   }
   if (message.stopReason === "error" || message.stopReason === "aborted") {
     span.setAttribute(ATTR_ERROR_TYPE, message.stopReason);
@@ -806,7 +889,7 @@ function finishLlm(
   span.end();
 }
 
-function finishTool(span: Span, result: TraceToolResult, captureTools: boolean): void {
+function finishTool(span: Span, result: TraceToolResult, captureTools: boolean, structured: boolean): void {
   const isError = result.isError === true;
   span.setAttribute(ATTR_PI_TOOL_IS_ERROR, isError);
   if (isError) {
@@ -814,7 +897,7 @@ function finishTool(span: Span, result: TraceToolResult, captureTools: boolean):
     span.setStatus({ code: SpanStatusCode.ERROR, message: "tool_error" });
   }
   if (captureTools && result.output !== undefined) {
-    span.setAttribute(ATTR_GEN_AI_TOOL_CALL_RESULT, clampAttr(result.output));
+    span.setAttribute(ATTR_GEN_AI_TOOL_CALL_RESULT, structured ? structuredAttr(result.output) : clampAttr(result.output));
   }
   span.end();
 }

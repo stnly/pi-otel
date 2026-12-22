@@ -27,7 +27,7 @@ import {
   type Tracer,
   type Sampler,
 } from "@opentelemetry/api";
-import type { SpanExporter, SpanProcessor, ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import type { SpanExporter, SpanProcessor, ReadableSpan } from "@opentelemetry/sdk-trace";
 import type { PushMetricExporter } from "@opentelemetry/sdk-metrics";
 import type { LogRecordExporter, LogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { OTLPLogExporter as LogProtoExporter } from "@opentelemetry/exporter-logs-otlp-proto";
@@ -55,14 +55,14 @@ import {
   PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import {
-  BasicTracerProvider,
+  TracerProvider,
   BatchSpanProcessor,
   ConsoleSpanExporter,
   AlwaysOffSampler,
   ParentBasedSampler,
   SimpleSpanProcessor,
   TraceIdRatioBasedSampler,
-} from "@opentelemetry/sdk-trace-base";
+} from "@opentelemetry/sdk-trace";
 import {
   ATTR_SERVICE_INSTANCE_ID,
   ATTR_SERVICE_NAME,
@@ -117,7 +117,7 @@ export interface TelemetryRuntime {
   logger: Logger | null;
   loggerProvider?: LoggerProvider;
   meterProvider?: MeterProvider;
-  traceProvider?: BasicTracerProvider;
+  traceProvider?: TracerProvider;
   health: ExportHealth;
   /** Force-flush all active providers. Best-effort; never throws. */
   flush: () => Promise<void>;
@@ -559,7 +559,7 @@ export async function startRuntime(
   // --- Traces ---
   const socketReaper = new ExportSocketReaper();
   const agentOpts = { httpAgentOptions: socketReaper.agentFactory };
-  let traceProvider: BasicTracerProvider | undefined;
+  let traceProvider: TracerProvider | undefined;
   if (cfg.enabled && cfg.traces.enabled) {
     const traceTokens = effectiveExporterTokens(cfg.tracesExporters, hasUI, mode);
     if (signalExportersActive(traceTokens)) {
@@ -585,7 +585,7 @@ export async function startRuntime(
           }
           spanProcessors.push(
             new CountingSpanProcessor(
-              new BatchSpanProcessor(exporter, {
+              new BatchSpanProcessor({ exporter,
                 scheduledDelayMillis: cfg.tracesExportInterval,
                 maxQueueSize: cfg.tracesMaxQueueSize,
                 maxExportBatchSize: cfg.tracesMaxExportBatchSize,
@@ -595,11 +595,11 @@ export async function startRuntime(
             ),
           );
         } else if (token === "console") {
-          spanProcessors.push(new SimpleSpanProcessor(new ConsoleSpanExporter()));
+          spanProcessors.push(new SimpleSpanProcessor({ exporter: new ConsoleSpanExporter() }));
         }
       }
       if (spanProcessors.length > 0) {
-        traceProvider = new BasicTracerProvider({
+        traceProvider = new TracerProvider({
           resource,
           sampler: buildSampler(cfg),
           spanProcessors,

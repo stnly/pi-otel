@@ -678,8 +678,8 @@ describe("sampler selection", () => {
 });
 
 describe("semconv dialect", () => {
-  test("defaults to 1.43", () => {
-    assert.equal(resolveConfig("/nonexistent").semconv, "1.43");
+  test("defaults to genai-0.1.0", () => {
+    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1.0");
   });
 
   test("PI_OTEL_SEMCONV selects each dialect; unknown values fall back to 1.43", () => {
@@ -687,13 +687,13 @@ describe("semconv dialect", () => {
     assert.equal(resolveConfig("/nonexistent").semconv, "1.36");
     process.env.PI_OTEL_SEMCONV = "1.37";
     assert.equal(resolveConfig("/nonexistent").semconv, "1.37");
-    process.env.PI_OTEL_SEMCONV = "genai-0.1";
-    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1", "accepts the genai-0.1 dialect");
     process.env.PI_OTEL_SEMCONV = "genai-0.1.0";
-    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1", "accepts the full genai-0.1.0 name");
+    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1.0", "accepts the genai-0.1.0 dialect");
+    process.env.PI_OTEL_SEMCONV = "genai-0.1";
+    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1.0", "accepts the genai-0.1 alias");
     process.env.PI_OTEL_SEMCONV = "latest";
-    assert.equal(resolveConfig("/nonexistent").semconv, "1.43", "unknown names fall back to the default");
+    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1.0", "unknown names fall back to the default");
     process.env.PI_OTEL_SEMCONV = "1.44";
-    assert.equal(resolveConfig("/nonexistent").semconv, "1.43", "future versions fall back until supported");
+    assert.equal(resolveConfig("/nonexistent").semconv, "genai-0.1.0", "future versions fall back until supported");
   });
 });

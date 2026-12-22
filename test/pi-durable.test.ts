@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BasicTracerProvider, InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { TracerProvider, InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Type, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
@@ -16,8 +16,8 @@ const context = BACKGROUND_CONTEXT;
 
 async function run(script: ReturnType<typeof fauxAssistantMessage>[]) {
   const exporter = new InMemorySpanExporter();
-  const provider = new BasicTracerProvider({
-    spanProcessors: [new (await import("@opentelemetry/sdk-trace-base")).SimpleSpanProcessor(exporter)],
+  const provider = new TracerProvider({
+    spanProcessors: [new (await import("@opentelemetry/sdk-trace")).SimpleSpanProcessor({ exporter })],
   });
   const tracer = provider.getTracer("pi-otel-durable-test");
   const traces = createDurableTraces({ tracer, captureContent: "metadata_only" });
@@ -67,7 +67,7 @@ test("a durable turn emits a chat span and a linked tool span on one trace", asy
     fauxAssistantMessage("done"),
   ]);
   const names = spans.map((span) => span.name).sort();
-  assert.deepEqual(names, ["pi.llm_request", "pi.llm_request", "pi.tool.echo"].sort());
+  assert.deepEqual(names, ["chat", "chat", "execute_tool echo"].sort());
 
   const expected = conversationTraceId(conversationId);
   for (const span of spans) {
@@ -76,7 +76,7 @@ test("a durable turn emits a chat span and a linked tool span on one trace", asy
     assert.equal(span.attributes["gen_ai.agent.name"], "pi");
   }
 
-  const chats = spans.filter((span) => span.name === "pi.llm_request");
+  const chats = spans.filter((span) => span.name === "chat");
   const finished = chats.find((span) => JSON.stringify(span.attributes["gen_ai.response.finish_reasons"]).includes("stop"));
   assert.ok(finished, "a chat span records the final stop reason");
   assert.equal(finished.attributes["gen_ai.operation.name"], "chat");
@@ -88,7 +88,7 @@ test("a durable turn emits a chat span and a linked tool span on one trace", asy
     "the chat span records time to first chunk",
   );
 
-  const tool = spans.find((span) => span.name === "pi.tool.echo");
+  const tool = spans.find((span) => span.name === "execute_tool echo");
   assert.ok(tool);
   assert.equal(tool.attributes["gen_ai.operation.name"], "execute_tool");
   assert.equal(tool.attributes["gen_ai.tool.name"], "echo");
@@ -101,7 +101,7 @@ test("metadata_only stays clear of the prompt when the model errors", async () =
   const { spans } = await run([
     fauxAssistantMessage("nope", { stopReason: "error", errorMessage: "provider down" }),
   ]);
-  const chat = spans.find((span) => span.name === "pi.llm_request");
+  const chat = spans.find((span) => span.name === "chat");
   assert.ok(chat);
   assert.equal(chat.status.code, 2);
   assert.equal(chat.attributes["error.type"], "error");

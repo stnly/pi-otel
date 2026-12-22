@@ -4,12 +4,12 @@ import { hostname } from "node:os";
 import { trace, metrics, diag, DiagLogLevel } from "@opentelemetry/api";
 import { logs as logsApi } from "@opentelemetry/api-logs";
 import {
-  BasicTracerProvider,
+  TracerProvider,
   BatchSpanProcessor,
   InMemorySpanExporter,
   type ReadableSpan,
   type SpanExporter,
-} from "@opentelemetry/sdk-trace-base";
+} from "@opentelemetry/sdk-trace";
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import {
@@ -252,7 +252,7 @@ describe("shutdown", () => {
         // (BatchSpanProcessor.forceFlush is what blocks on the never-called cb.)
       },
     };
-    const traceProvider = new BasicTracerProvider({
+    const traceProvider = new TracerProvider({
       resource: resourceFromAttributes({ "service.name": "pi-test" }),
       spanProcessors: [
         // exportTimeoutMillis bounds the BatchSpanProcessor's own internal
@@ -260,7 +260,7 @@ describe("shutdown", () => {
         // just above shutdownTimeoutMs so our shutdown race is what fires first
         // (proving the timeout path), while the processor's timer still settles
         // shortly after so the test process exits without hanging on it.
-        new BatchSpanProcessor(hangingExporter, { exportTimeoutMillis: 600 }),
+        new BatchSpanProcessor({ exporter: hangingExporter, exportTimeoutMillis: 600 }),
       ],
     });
     // End a span so the batch processor has pending work to flush on shutdown;

@@ -22,7 +22,7 @@
 
 import { type Counter, type Histogram, type MeterProvider } from "@opentelemetry/api";
 import { extensionVersion } from "./version.js";
-import type { SemconvDialect } from "./config.js";
+import { DEFAULT_SEMCONV, type SemconvDialect } from "./config.js";
 import {
   METRIC_OP_DURATION,
   METRIC_TOKEN_USAGE,
@@ -30,6 +30,7 @@ import {
   METRIC_GEN_AI_INFERENCE_DURATION,
   METRIC_GEN_AI_INFERENCE_INPUT_TOKENS,
   METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_TIME_PER_OUTPUT_CHUNK,
   METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK,
   METRIC_GEN_AI_INFERENCE_USAGE_INPUT_TOKENS,
   METRIC_GEN_AI_INFERENCE_USAGE_OUTPUT_TOKENS,
@@ -59,6 +60,8 @@ export interface Metrics {
   opDuration: Histogram;
   /** Time to first chunk (s), named by dialect. */
   timeToFirstToken: Histogram;
+  /** genai-0.1.0: gen_ai.client.inference.time_per_output_chunk (s). */
+  timePerOutputChunk?: Histogram;
   /** pi.llm.time_to_completion (s) - request start to final assistant token. */
   timeToCompletion: Histogram;
   /** gen_ai.client.token.usage ({token}) in dialects before genai-0.1. */
@@ -98,7 +101,7 @@ export interface Metrics {
 }
 
 function timeToFirstChunkName(semconv: SemconvDialect): string {
-  if (semconv === "genai-0.1") return METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK;
+  if (semconv === "genai-0.1.0") return METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK;
   if (semconv === "1.43") return METRIC_GEN_AI_TIME_TO_FIRST_CHUNK;
   return METRIC_LLM_TTFT;
 }
@@ -106,11 +109,11 @@ function timeToFirstChunkName(semconv: SemconvDialect): string {
 /** Create metric handles bound to this MeterProvider. Returns null if no provider. */
 export function createMetrics(
   provider: MeterProvider | null | undefined,
-  semconv: SemconvDialect = "1.43",
+  semconv: SemconvDialect = DEFAULT_SEMCONV,
 ): Metrics | null {
   if (!provider) return null;
   const meter = provider.getMeter(METER_NAME, METER_VERSION);
-  const genai01 = semconv === "genai-0.1";
+  const genai01 = semconv === "genai-0.1.0";
   const metrics: Metrics = {
     opDuration: meter.createHistogram(genai01 ? METRIC_GEN_AI_INFERENCE_DURATION : METRIC_OP_DURATION, {
       description: "Duration of GenAI client operations",
@@ -154,6 +157,10 @@ export function createMetrics(
     }),
   };
   if (genai01) {
+    metrics.timePerOutputChunk = meter.createHistogram(METRIC_GEN_AI_INFERENCE_TIME_PER_OUTPUT_CHUNK, {
+      description: "Time between streamed output chunks after the first",
+      unit: "s",
+    });
     metrics.inputTokenUsage = meter.createHistogram(METRIC_GEN_AI_INFERENCE_INPUT_TOKENS, {
       description: "Input tokens per inference operation",
       unit: "{token}",
