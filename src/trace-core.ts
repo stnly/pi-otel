@@ -375,7 +375,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     if (existing !== undefined && existing !== null && !(typeof existing === "object" && Object.isFrozen(existing))) {
       return streamOptions;
     }
-    return { ...base, telemetry: createOtelTelemetry(options.tracer, parent) };
+    return { ...base, telemetry: createOtelTelemetry(options.tracer, parent, ["pi.ai.request"]) };
   };
 
   const wrapModels = (models: TraceModels | undefined): void => {

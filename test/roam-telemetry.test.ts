@@ -192,11 +192,9 @@ test("first content event on the model stream records time to first token", asyn
     assert.equal(span.attributes[ATTR_GEN_AI_REQUEST_STREAM], true);
     assert.ok(typeof span.attributes[ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK] === "number");
     assert.ok(span.events.some((event) => event.name === EVENT_GEN_AI_FIRST_TOKEN));
-    const aiRequest = finished.find((s) => s.name === "pi.ai.request");
-    assert.ok(aiRequest, "pi-ai telemetry lands as a child span");
-    assert.equal(aiRequest.parentSpanContext?.spanId, span.spanContext().spanId);
-    assert.equal(aiRequest.spanContext().traceId, span.spanContext().traceId);
-    assert.ok(aiRequest.events.some((event) => event.name === "pi.ai.first_chunk"));
+    assert.equal(finished.find((s) => s.name === "pi.ai.request"), undefined, "pi.ai.request folds into pi.llm_request");
+    assert.ok(span.events.some((event) => event.name === "pi.ai.first_chunk"));
+    assert.equal(span.attributes.provider, undefined, "duplicate pi.ai attributes are not copied");
   } finally {
     await close();
   }

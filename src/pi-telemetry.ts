@@ -67,6 +67,8 @@ export interface PiTelemetrySpan extends PiTelemetryContext {
 interface SpanState {
   readonly context: OtelContext;
   readonly span: Span | undefined;
+  /** Set when a folded span delegates its events and status to an existing recording span. */
+  readonly foldedInto?: Span;
   readonly spanContext: SpanContext | undefined;
   explicitStatus: boolean;
 }
@@ -122,41 +124,53 @@ function makePropagation(tracer: Tracer): PiTelemetryPropagation {
     extract(carrier) {
       const remote = parseTraceparent(carrier);
       if (remote === undefined) return createOtelTelemetry(tracer);
-      return createHandle(tracer, makePropagation(tracer), {
-        context: trace.setSpanContext(ROOT_CONTEXT, remote),
-        span: undefined,
-        spanContext: remote,
-        explicitStatus: false,
-      });
+      return createHandle(
+        tracer,
+        makePropagation(tracer),
+        {
+          context: trace.setSpanContext(ROOT_CONTEXT, remote),
+          span: undefined,
+          spanContext: remote,
+          explicitStatus: false,
+        },
+        undefined,
+      );
     },
   };
 }
 
-function createHandle(tracer: Tracer, propagation: PiTelemetryPropagation, state: SpanState): PiTelemetrySpan {
+function createHandle(
+  tracer: Tracer,
+  propagation: PiTelemetryPropagation,
+  state: SpanState,
+  fold: readonly string[] | undefined,
+): PiTelemetrySpan {
   const span = state.span;
+  const target = state.span ?? state.foldedInto;
   const handle: PiTelemetrySpan = {
     propagation,
     startSpan<T>(options: PiTelemetrySpanOptions, callback: (child: PiTelemetrySpan) => T | Promise<T>): Promise<T> {
-      return startSpan(tracer, propagation, state.context, options, callback);
+      return startSpan(tracer, propagation, state.context, options, callback, fold);
     },
     addLink(link) {
-      if (span === undefined) return;
+      if (target === undefined) return;
       const otelLink = linkOf(link);
-      if (otelLink !== undefined) span.addLink(otelLink);
+      if (otelLink !== undefined) target.addLink(otelLink);
     },
     addEvent(name, attributes) {
-      span?.addEvent(name, toAttributes(attributes));
+      target?.addEvent(name, toAttributes(attributes));
     },
     setAttributes(attributes) {
+      // A folded span's attributes duplicate the gen_ai.* attributes of the span it folds into.
       span?.setAttributes(toAttributes(attributes));
     },
     setStatus(status) {
-      if (span === undefined) return;
+      if (target === undefined) return;
       state.explicitStatus = true;
       if (status.status === "error") {
         const message = status.error?.message ?? status.error?.name;
-        span.setStatus(message === undefined ? { code: SpanStatusCode.ERROR } : { code: SpanStatusCode.ERROR, message });
-      } else {
+        target.setStatus(message === undefined ? { code: SpanStatusCode.ERROR } : { code: SpanStatusCode.ERROR, message });
+      } else if (span !== undefined) {
         span.setStatus({ code: SpanStatusCode.OK });
       }
     },
@@ -171,7 +185,32 @@ function startSpan<T>(
   parent: OtelContext,
   options: PiTelemetrySpanOptions,
   callback: (span: PiTelemetrySpan) => T | Promise<T>,
+  fold: readonly string[] | undefined,
 ): Promise<T> {
+  const parentSpan = trace.getSpan(parent);
+  if (fold?.includes(options.name) === true && parentSpan?.isRecording() === true) {
+    const foldedState: SpanState = {
+      context: parent,
+      span: undefined,
+      foldedInto: parentSpan,
+      spanContext: parentSpan.spanContext(),
+      explicitStatus: false,
+    };
+    const folded = createHandle(tracer, propagation, foldedState, fold);
+    return (async () => {
+      try {
+        return await callback(folded);
+      } catch (error) {
+        if (!foldedState.explicitStatus) {
+          parentSpan.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+        throw error;
+      }
+    })();
+  }
   const links = options.links?.map((link) => linkOf(link)).filter((link): link is Link => link !== undefined);
   const span = tracer.startSpan(
     options.name,
@@ -187,7 +226,7 @@ function startSpan<T>(
     spanContext: span.spanContext(),
     explicitStatus: false,
   };
-  const handle = createHandle(tracer, propagation, state);
+  const handle = createHandle(tracer, propagation, state, fold);
   return (async () => {
     try {
       return await callback(handle);
@@ -211,13 +250,22 @@ function startSpan<T>(
  * `pi.ai.request` spans into OTel; with `parent`, its spans nest under the
  * span in that context.
  */
-export function createOtelTelemetry(tracer: Tracer, parent?: OtelContext): PiTelemetrySpan {
+export function createOtelTelemetry(
+  tracer: Tracer,
+  parent?: OtelContext,
+  fold: readonly string[] = [],
+): PiTelemetrySpan {
   const context = parent ?? ROOT_CONTEXT;
   const parentSpan = trace.getSpan(context);
-  return createHandle(tracer, makePropagation(tracer), {
-    context,
-    span: undefined,
-    spanContext: parentSpan?.spanContext(),
-    explicitStatus: false,
-  });
+  return createHandle(
+    tracer,
+    makePropagation(tracer),
+    {
+      context,
+      span: undefined,
+      spanContext: parentSpan?.spanContext(),
+      explicitStatus: false,
+    },
+    fold,
+  );
 }
