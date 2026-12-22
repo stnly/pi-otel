@@ -19,5 +19,9 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
+      # Pi Roam provides @earendil-works/pi-roam at runtime, so it is an
+      # optional peer rather than a dependency. Install it here for the types
+      # src/worker.ts compiles against.
+      - run: npm install --no-save --no-package-lock @earendil-works/pi-roam@^1.11.0
       - run: npm run typecheck
       - run: npm test
