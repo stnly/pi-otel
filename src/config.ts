@@ -27,14 +27,16 @@ export type SamplerSpec =
   | "traceidratio"
   | "parentbased_traceidratio";
 
-/** GenAI attribute dialect, versioned by the opentelemetry/semantic-conventions
- * release that defined the attribute set. `1.36` is the pre-2025-10 set
- * (`gen_ai.system`, message span events). `1.37` is the 2025-10 rework
- * (`gen_ai.provider.name`, no message events). `1.43` additionally adopts the
- * registry usage-attribute names (`gen_ai.usage.cache_read.input_tokens`,
+/** GenAI attribute dialect, versioned by the release that defined the set.
+ * `1.36` is the pre-2025-10 set (`gen_ai.system`, message span events).
+ * `1.37` is the 2025-10 rework (`gen_ai.provider.name`, no message events).
+ * `1.43` adopts the registry usage-attribute names (`cache_read`,
  * `cache_creation`, `reasoning.output_tokens`), `gen_ai.request.stream`, and
- * the `gen_ai.client.operation.time_to_first_chunk` metric. */
-export type SemconvDialect = "1.36" | "1.37" | "1.43";
+ * `gen_ai.client.operation.time_to_first_chunk`. `genai-0.1` follows
+ * semantic-conventions-genai v0.1.0: `gen_ai.client.inference.*` metrics,
+ * `gen_ai.usage.cache_write.input_tokens`, `gen_ai.conversation.compacted`,
+ * `gen_ai.execute_tool.duration`, and the `gen_ai.invoke_agent.*` metrics. */
+export type SemconvDialect = "1.36" | "1.37" | "1.43" | "genai-0.1";
 
 export const DEFAULT_SEMCONV: SemconvDialect = "1.43";
 
@@ -287,6 +289,7 @@ export function normalizeSemconv(v: string | undefined): SemconvDialect {
   if (p === "1.36") return "1.36";
   if (p === "1.37") return "1.37";
   if (p === "1.43") return "1.43";
+  if (p === "genai-0.1" || p === "genai-0.1.0") return "genai-0.1";
   return DEFAULT_SEMCONV;
 }
 

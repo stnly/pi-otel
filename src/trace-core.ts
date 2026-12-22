@@ -34,12 +34,15 @@ import { SeverityNumber, type LogAttributes, type Logger } from "@opentelemetry/
 import {
   ATTR_ERROR_TYPE,
   ATTR_EXCEPTION_MESSAGE,
+  ATTR_GEN_AI_AGENT_INVOCATION_ROOT,
   ATTR_GEN_AI_AGENT_NAME,
   ATTR_GEN_AI_CACHE_CREATION_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_READ_TOKENS,
   ATTR_GEN_AI_CACHE_WRITE_1H_TOKENS,
+  ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_WRITE_TOKENS,
+  ATTR_GEN_AI_CONVERSATION_COMPACTED,
   ATTR_GEN_AI_COST_USD,
   ATTR_GEN_AI_INPUT_MESSAGES,
   ATTR_GEN_AI_INPUT_TOKENS,
@@ -55,6 +58,7 @@ import {
   ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
   ATTR_GEN_AI_RESPONSE_ID,
   ATTR_GEN_AI_RESPONSE_MODEL,
+  ATTR_GEN_AI_TOKEN_MODALITY,
   ATTR_GEN_AI_TOKEN_TYPE,
   ATTR_GEN_AI_TOOL_CALL_ARGUMENTS,
   ATTR_GEN_AI_TOOL_CALL_ID,
@@ -76,16 +80,27 @@ const ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id";
 
 /** The metric instruments the hooks record into (a subset of pi-otel's full set). */
 export interface TraceMetrics {
-  readonly opDuration: Histogram;
-  readonly timeToFirstToken: Histogram;
-  readonly timeToCompletion: Histogram;
-  readonly tokenUsage: Histogram;
-  readonly toolCalls: Counter;
-  readonly promptCount: Counter;
-  readonly turnCount: Counter;
-  readonly turnCancellations: Counter;
-  readonly compactionCount: Counter;
-  readonly sessionDuration: Histogram;
+  opDuration: Histogram;
+  timeToFirstToken: Histogram;
+  timeToCompletion: Histogram;
+  tokenUsage?: Histogram;
+  inputTokenUsage?: Histogram;
+  outputTokenUsage?: Histogram;
+  usageInputTokens?: Counter;
+  usageOutputTokens?: Counter;
+  usageCacheReadInputTokens?: Counter;
+  usageCacheWriteInputTokens?: Counter;
+  usageReasoningOutputTokens?: Counter;
+  toolCalls: Counter;
+  toolDuration?: Histogram;
+  agentDuration?: Histogram;
+  agentInferenceCalls?: Histogram;
+  agentToolCalls?: Histogram;
+  promptCount: Counter;
+  turnCount: Counter;
+  turnCancellations: Counter;
+  compactionCount: Counter;
+  sessionDuration: Histogram;
 }
 
 export interface TraceCoreOptions {
@@ -93,7 +108,7 @@ export interface TraceCoreOptions {
   /** Default `metadata_only`. `full` ships prompts, completions, and tool payloads. */
   captureContent?: ContentCapture;
   /** `1.43` uses the registry cache and reasoning attribute names. */
-  semconv?: "1.36" | "1.37" | "1.43";
+  semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1";
   /** Optional metric instruments. Without them no metrics are recorded. */
   metrics?: TraceMetrics | null;
   /** Optional logger for `pi.*` lifecycle events. Without it no logs are emitted. */
@@ -186,6 +201,13 @@ interface ConversationTrace {
   /** Span context of the last model call, kept after that span ends so a tool can link to it. */
   lastLlm: SpanContext | undefined;
   tools: Map<string, Span>;
+  toolStarts: Map<string, number>;
+  /** True after a compaction in this conversation, for gen_ai.conversation.compacted. */
+  compacted: boolean;
+  /** Start time of the first request, for gen_ai.invoke_agent.duration. */
+  startedAt: number | undefined;
+  llmCalls: number;
+  toolCalls: number;
 }
 
 /** 32 hex chars. The same conversation id always yields the same trace id. */
@@ -193,7 +215,14 @@ export function conversationTraceId(conversationId: string): string {
   return createHash("sha256").update(`pi-otel:${conversationId}`).digest("hex").slice(0, 32);
 }
 
-function usageKeys(semconv: "1.36" | "1.37" | "1.43") {
+function usageKeys(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1") {
+  if (semconv === "genai-0.1") {
+    return {
+      cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
+      cacheWrite: ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
+      reasoning: ATTR_GEN_AI_REASONING_OUTPUT_TOKENS,
+    };
+  }
   if (semconv === "1.43") {
     return {
       cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
@@ -271,7 +300,16 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
   const bucket = (id: string): ConversationTrace => {
     const found = conversations.get(id);
     if (found) return found;
-    const created: ConversationTrace = { llm: new Map(), lastLlm: undefined, tools: new Map() };
+    const created: ConversationTrace = {
+      llm: new Map(),
+      lastLlm: undefined,
+      tools: new Map(),
+      toolStarts: new Map(),
+      compacted: false,
+      startedAt: undefined,
+      llmCalls: 0,
+      toolCalls: 0,
+    };
     conversations.set(id, created);
     return created;
   };
@@ -284,11 +322,34 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     return attrs;
   };
 
+  /** genai-0.1 agent invocation metrics for one conversation. */
+  const recordAgentInvocation = (conversationId: string, state: ConversationTrace): void => {
+    if (semconv !== "genai-0.1") return;
+    const m = options.metrics;
+    if (!m || state.startedAt === undefined) return;
+    const base = commonAttrs(conversationId);
+    base[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+    base[ATTR_GEN_AI_AGENT_INVOCATION_ROOT] = true;
+    const durationAttrs: Attributes = { ...base, [ATTR_GEN_AI_OPERATION_NAME]: "invoke_agent" };
+    const callsAttrs: Attributes = { ...base, [ATTR_GEN_AI_OPERATION_NAME]: "invoke_agent" };
+    try {
+      m.agentDuration?.record(Math.max(0, (Date.now() - state.startedAt) / 1000), durationAttrs);
+      m.agentInferenceCalls?.record(state.llmCalls, callsAttrs);
+      m.agentToolCalls?.record(state.toolCalls, callsAttrs);
+    } catch {
+      /* best-effort */
+    }
+  };
+
   const noteFirstToken = (record: StreamRecord): void => {
     const request = record.request;
     if (request?.span === undefined) return;
     const elapsedSec = Math.max(0, (performance.now() - request.startedAt) / 1000);
     const attrs = commonAttrs(request.conversationId);
+    if (semconv === "genai-0.1") {
+      attrs[ATTR_GEN_AI_OPERATION_NAME] = "chat";
+      attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+    }
     if (record.provider !== undefined) attrs[ATTR_GEN_AI_PROVIDER_NAME] = record.provider;
     if (record.model !== undefined) attrs[ATTR_GEN_AI_REQUEST_MODEL] = record.model;
     try {
@@ -296,7 +357,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     } catch {
       /* best-effort */
     }
-    if (semconv === "1.43") {
+    if (semconv === "1.43" || semconv === "genai-0.1") {
       request.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
   };
@@ -419,7 +480,12 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         if (capturePrompt && request.messages.length > 0) {
           attributes[ATTR_GEN_AI_INPUT_MESSAGES] = clampAttr(request.messages);
         }
-        if (semconv === "1.43") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
+        if (semconv === "1.43" || semconv === "genai-0.1") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
+        if (semconv === "genai-0.1") {
+          if (state.compacted) attributes[ATTR_GEN_AI_CONVERSATION_COMPACTED] = true;
+          state.startedAt ??= api.now?.() ?? Date.now();
+          state.llmCalls += 1;
+        }
         const opened = start(conversationId, SPAN_LLM_REQUEST, attributes, SpanKind.CLIENT);
         opened.span.setAttribute("pi.durable.task_id", taskId);
         state.llm.set(taskId, opened);
@@ -518,6 +584,13 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         if (message.model) attrs[ATTR_GEN_AI_REQUEST_MODEL] = message.model;
         if (message.responseModel) attrs[ATTR_GEN_AI_RESPONSE_MODEL] = message.responseModel;
         if (message.provider) attrs[ATTR_GEN_AI_PROVIDER_NAME] = message.provider;
+        if (semconv === "genai-0.1") {
+          attrs[ATTR_GEN_AI_OPERATION_NAME] = "chat";
+          attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+          if (message.stopReason === "error" || message.stopReason === "aborted") {
+            attrs[ATTR_ERROR_TYPE] = message.stopReason;
+          }
+        }
         const m = options.metrics;
         if (m) {
           try {
@@ -528,19 +601,35 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
               m.timeToCompletion.record(elapsedSec, attrs);
             }
             const usage = message.usage;
+            if (semconv === "genai-0.1") {
+              m.inputTokenUsage?.record(usage?.input ?? 0, attrs);
+              m.outputTokenUsage?.record(usage?.output ?? 0, attrs);
+            }
             if (usage) {
-              const token = (value: number | undefined, tokenType: string, requirePositive = false): void => {
-                if (typeof value !== "number" || !Number.isFinite(value)) return;
-                if (requirePositive && value <= 0) return;
-                m.tokenUsage.record(value, { ...attrs, [ATTR_GEN_AI_TOKEN_TYPE]: tokenType });
-              };
-              token(usage.input, "input");
-              token(usage.output, "output");
-              if (semconv !== "1.43") {
-                token(usage.cacheRead, "cache_read", true);
-                token(usage.cacheWrite, "cache_write", true);
-                token(usage.cacheWrite1h, "cache_write_1h", true);
-                token(usage.reasoning, "reasoning", true);
+              if (semconv === "genai-0.1") {
+                const known = (value: number | undefined): value is number =>
+                  typeof value === "number" && Number.isFinite(value);
+                const positive = (value: number | undefined): value is number => known(value) && value > 0;
+                const modalityAttrs: Attributes = { ...attrs, [ATTR_GEN_AI_TOKEN_MODALITY]: "unknown" };
+                if (positive(usage.input)) m.usageInputTokens?.add(usage.input, modalityAttrs);
+                if (positive(usage.output)) m.usageOutputTokens?.add(usage.output, modalityAttrs);
+                if (positive(usage.cacheRead)) m.usageCacheReadInputTokens?.add(usage.cacheRead, modalityAttrs);
+                if (positive(usage.cacheWrite)) m.usageCacheWriteInputTokens?.add(usage.cacheWrite, modalityAttrs);
+                if (positive(usage.reasoning)) m.usageReasoningOutputTokens?.add(usage.reasoning, attrs);
+              } else {
+                const token = (value: number | undefined, tokenType: string, requirePositive = false) => {
+                  if (typeof value !== "number" || !Number.isFinite(value)) return;
+                  if (requirePositive && value <= 0) return;
+                  m.tokenUsage?.record(value, { ...attrs, [ATTR_GEN_AI_TOKEN_TYPE]: tokenType });
+                };
+                token(usage.input, "input");
+                token(usage.output, "output");
+                if (semconv !== "1.43") {
+                  token(usage.cacheRead, "cache_read", true);
+                  token(usage.cacheWrite, "cache_write", true);
+                  token(usage.cacheWrite1h, "cache_write_1h", true);
+                  token(usage.reasoning, "reasoning", true);
+                }
               }
             }
             if (message.stopReason === "aborted") m.turnCancellations.add(1, attrs);
@@ -573,6 +662,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         const opened = start(conversationId, spanToolName(call.name), attributes, SpanKind.INTERNAL);
         if (state.lastLlm?.traceId && state.lastLlm.spanId) opened.span.addLink({ context: state.lastLlm });
         state.tools.set(call.id, opened.span);
+        state.toolStarts.set(call.id, performance.now());
         return undefined;
       },
       afterTool(call, result, api) {
@@ -581,13 +671,23 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         const span = state?.tools.get(call.id);
         if (!state || !span) return undefined;
         state.tools.delete(call.id);
+        const toolStartedAt = state.toolStarts.get(call.id);
+        state.toolStarts.delete(call.id);
+        state.toolCalls += 1;
         finishTool(span, result, captureTools);
 
         const attrs = commonAttrs(conversationId);
         attrs[ATTR_GEN_AI_TOOL_NAME] = call.name;
         if (result.isError === true) attrs[ATTR_ERROR_TYPE] = "tool_error";
         try {
-          options.metrics?.toolCalls.add(1, attrs);
+          const m = options.metrics;
+          m?.toolCalls.add(1, attrs);
+          if (semconv === "genai-0.1" && toolStartedAt !== undefined) {
+            m?.toolDuration?.record(Math.max(0, (performance.now() - toolStartedAt) / 1000), {
+              ...attrs,
+              [ATTR_GEN_AI_AGENT_NAME]: GEN_AI_SYSTEM,
+            });
+          }
         } catch {
           /* best-effort */
         }
@@ -603,6 +703,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     compaction: {
       beforeCompact(compaction, api) {
         const conversationId = String(api.conversationId);
+        bucket(conversationId).compacted = true;
         const attrs = commonAttrs(conversationId);
         const logAttrs: LogAttributes = {};
         if (compaction.reason !== undefined) {
@@ -632,6 +733,9 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         });
       },
       end(reason = "worker_end") {
+        for (const [conversationId, state] of conversations) {
+          recordAgentInvocation(conversationId, state);
+        }
         const elapsedSec = Math.max(0, (Date.now() - sessionStartedAt) / 1000);
         try {
           options.metrics?.sessionDuration.record(elapsedSec, commonAttrs());
@@ -646,6 +750,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     endConversation(conversationId) {
       const state = conversations.get(conversationId);
       if (!state) return;
+      recordAgentInvocation(conversationId, state);
       conversations.delete(conversationId);
       for (const opened of state.llm.values()) {
         opened.span.setAttribute(ATTR_PI_CANCELLED, true);

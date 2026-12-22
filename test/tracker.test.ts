@@ -1593,3 +1593,65 @@ describe("semconv dialect", () => {
     assert.equal(hx.metrics.histograms["ttft"]?.length, 1, "ttft metric point recorded");
   });
 });
+
+describe("genai-0.1 dialect", () => {
+  test("writes v0.1.0 attributes and metrics", async () => {
+    const hx = makeHarness({ captureContent: "full", semconv: "genai-0.1" });
+    hx.tracker.startSession();
+    hx.tracker.startInteraction("p");
+    hx.tracker.startTurn(0);
+    hx.tracker.startLlm("m", "anthropic");
+    hx.tracker.noteUserInput("p");
+    hx.tracker.noteFirstToken({ role: "assistant" });
+    hx.tracker.startTool("tc1", "read", { path: "/x" });
+    hx.tracker.endTool("tc1", false, { output: "ok" });
+    hx.tracker.completeLlm(
+      asstMsg({ text: "t", stopReason: "stop", input: 100, output: 20, cacheRead: 5, cacheWrite: 3, cacheWrite1h: 2, reasoning: 7 }),
+    );
+    hx.tracker.endTurn();
+    hx.tracker.endInteraction();
+    hx.tracker.endSession();
+    await hx.flush();
+    const a = hx.span(SPAN_LLM_REQUEST).attributes;
+    assert.equal(a["gen_ai.usage.cache_write.input_tokens"], 3, "cache_write input tokens");
+    assert.equal(a["gen_ai.usage.cache_creation.input_tokens"], undefined, "no cache_creation key");
+    assert.equal(a["gen_ai.request.stream"], true);
+    assert.equal(typeof a["gen_ai.response.time_to_first_chunk"], "number");
+    assert.equal(hx.metrics.histograms["inputTokens"]?.[0]?.value, 100);
+    assert.equal(hx.metrics.histograms["outputTokens"]?.[0]?.value, 20);
+    assert.equal(hx.metrics.histograms["tokens"], undefined, "old token.usage is not recorded");
+    assert.equal(hx.metrics.counters["usageInput"]?.[0]?.value, 100);
+    assert.equal(hx.metrics.counters["usageInput"]?.[0]?.attrs["gen_ai.token.modality"], "unknown");
+    assert.equal(hx.metrics.counters["usageOutput"]?.[0]?.value, 20);
+    assert.equal(hx.metrics.counters["usageCacheRead"]?.[0]?.value, 5);
+    assert.equal(hx.metrics.counters["usageCacheWrite"]?.[0]?.value, 3);
+    assert.equal(hx.metrics.counters["usageReasoning"]?.[0]?.value, 7);
+    assert.equal(hx.metrics.counters["usageReasoning"]?.[0]?.attrs["gen_ai.token.modality"], undefined);
+    assert.equal(hx.metrics.histograms["op"]?.[0]?.attrs["gen_ai.operation.name"], "chat");
+    assert.equal(hx.metrics.histograms["op"]?.[0]?.attrs["gen_ai.provider.name"], "anthropic");
+    assert.equal(hx.metrics.histograms["ttft"]?.[0]?.attrs["gen_ai.operation.name"], "chat");
+    assert.ok((hx.metrics.histograms["toolDuration"]?.[0]?.value ?? -1) >= 0);
+    assert.equal(hx.metrics.histograms["toolDuration"]?.[0]?.attrs["gen_ai.tool.name"], "read");
+    assert.equal(hx.metrics.histograms["toolDuration"]?.[0]?.attrs["gen_ai.agent.name"], "pi");
+    assert.ok((hx.metrics.histograms["agentDuration"]?.[0]?.value ?? -1) >= 0);
+    assert.equal(hx.metrics.histograms["agentDuration"]?.[0]?.attrs["gen_ai.operation.name"], "invoke_agent");
+    assert.equal(hx.metrics.histograms["agentDuration"]?.[0]?.attrs["gen_ai.agent.invocation.root"], true);
+    assert.equal(hx.metrics.histograms["agentInferenceCalls"]?.[0]?.value, 1);
+    assert.equal(hx.metrics.histograms["agentToolCalls"]?.[0]?.value, 1);
+  });
+
+  test("marks the next LLM span after compaction", async () => {
+    const hx = makeHarness({ semconv: "genai-0.1" });
+    hx.tracker.startSession();
+    hx.tracker.startInteraction("p");
+    hx.tracker.startTurn(0);
+    hx.tracker.noteCompacted();
+    hx.tracker.startLlm("m", "anthropic");
+    hx.tracker.completeLlm(asstMsg({ text: "t" }));
+    hx.tracker.endTurn();
+    hx.tracker.endInteraction();
+    hx.tracker.endSession();
+    await hx.flush();
+    assert.equal(hx.span(SPAN_LLM_REQUEST).attributes["gen_ai.conversation.compacted"], true);
+  });
+});

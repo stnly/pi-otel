@@ -26,19 +26,21 @@ When pi auto-retries a failed provider call, auto-compacts, or continues with qu
 
 **Metrics** split by whether a released convention actually defines the name:
 
-`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, and (in the default 1.43 dialect) `gen_ai.client.operation.time_to_first_chunk` are registry metric names (verified against semantic-conventions releases through v1.43.0):
+Metric names depend on the dialect. `1.43` (default) uses the semantic-conventions v1.43.0 registry set; `genai-0.1` follows semantic-conventions-genai v0.1.0:
 
-- `gen_ai.client.operation.duration` (histogram, seconds)
-- `gen_ai.client.token.usage` (histogram, by `gen_ai.token.type`; in the 1.43 dialect the registry's `input`/`output` values only — cache and reasoning counts live in the span's `gen_ai.usage.*` attributes — while the 1.36/1.37 dialects keep their historical `cache_read`, `cache_write`, `cache_write_1h`, and `reasoning` series)
-- `gen_ai.client.operation.time_to_first_chunk` (histogram, seconds; 1.43 dialect only)
+- `gen_ai.client.operation.duration` (histogram, seconds; renamed to `gen_ai.client.inference.duration` in `genai-0.1`)
+- `gen_ai.client.token.usage` (histogram, by `gen_ai.token.type`; 1.43 records only `input`/`output`, 1.36/1.37 keep `cache_read`, `cache_write`, `cache_write_1h`, and `reasoning`; `genai-0.1` replaces it with `gen_ai.client.inference.operation.input_tokens` and `.output_tokens` plus the `gen_ai.client.inference.usage.*` counters)
+- `gen_ai.client.operation.time_to_first_chunk` (histogram, seconds; 1.43; `gen_ai.client.inference.time_to_first_chunk` in `genai-0.1`)
+- `gen_ai.execute_tool.duration` (histogram, seconds; `genai-0.1` only)
+- `gen_ai.invoke_agent.duration`, `gen_ai.invoke_agent.inference_calls`, `gen_ai.invoke_agent.tool_calls` (`genai-0.1` only)
 
-The remaining instruments measure things no released convention covers, so they live under `pi.*` instead of claiming an alignment that does not exist:
+The remaining instruments measure things no convention covers, so they live under `pi.*`:
 
-- `pi.llm.time_to_first_token` (histogram, seconds; gap between request start and the first streamed assistant token; the name the 1.36/1.37 dialects use — those releases define no time-to-first-chunk metric)
-- `pi.llm.time_to_completion` (histogram, seconds; gap between request start and the last streamed assistant token, sourced from the `message_end` event; no registry metric measures this — `time_per_output_chunk` measures inter-chunk gaps)
+- `pi.llm.time_to_first_token` (histogram, seconds; gap between request start and the first streamed assistant token; the name the 1.36/1.37 dialects use)
+- `pi.llm.time_to_completion` (histogram, seconds; gap between request start and the last streamed assistant token; no convention metric measures this)
 - `pi.tool.calls` (counter)
 
-Plus the rest of the `pi.*` set: `pi.session.duration`, `pi.prompt.count`, `pi.turn.count`, `pi.provider.retries`, `pi.turn.cancellations`, `pi.compaction.count`. The GenAI semantic conventions now develop in the `semantic-conventions-genai` repository (Development status, no tagged releases yet); when it cuts tags, a dated `semconv` dialect will adopt the `gen_ai.execute_tool.duration` and `gen_ai.invoke_agent.*` sets in one move.
+Plus the rest of the `pi.*` set: `pi.session.duration`, `pi.prompt.count`, `pi.turn.count`, `pi.provider.retries`, `pi.turn.cancellations`, `pi.compaction.count`. The `genai-0.1` dialect also sets `gen_ai.conversation.compacted` on LLM spans after a compaction and writes `gen_ai.usage.cache_write.input_tokens` in place of `cache_creation`. Structured `gen_ai.input.messages` and `gen_ai.output.messages` attributes remain JSON strings for now.
 
 Token usage uses a histogram. The semconv is explicit about this. Histograms let the backend show the p50 and p95 token distribution per request, which a counter cannot.
 
@@ -48,7 +50,7 @@ Token usage uses a histogram. The semconv is explicit about this. Histograms let
 
 - All three signals are on by default: traces, metrics, logs.
 - Standard OTLP over HTTP/protobuf (port 4318) or gRPC, configured with the standard `OTEL_*` env vars; `OTEL_EXPORTER_OTLP_HEADERS` auth works in both protocols.
-- Full GenAI semantic conventions on LLM spans, with dated dialects `1.43` (default), `1.37` and `1.36`.
+- Full GenAI semantic conventions on LLM spans, with dialects `1.43` (default), `genai-0.1`, `1.37` and `1.36`.
 - Per-project content capture: `full` (default), `no_tool_content`, `metadata_only`.
 - Per-signal toggles (`PI_OTEL_TRACES`, `PI_OTEL_METRICS`, `PI_OTEL_LOGS`) and per-signal exporters (`otlp`, `console`, `none`).
 - Head sampling, `parentbased_traceidratio` by default, tuned with `PI_OTEL_SAMPLE_RATIO`.
@@ -94,7 +96,7 @@ The same entry exports `createOtelTelemetry(tracer)`, an OTel-backed `TelemetryC
 
 Generation hooks emit `pi.llm_request` (`gen_ai.operation.name=chat`, provider, model, finish reasons, usage). Tool hooks emit `pi.tool.<name>` as a sibling and link it to the model span that requested the call. The trace id is the first 32 hex chars of `sha256("pi-otel:" + conversationId)`. After a restart, `harness.resume()` continues the conversation and the next model call lands on that same trace. Spans still open when the process died are gone. Call `traces.endConversation(conversationId)` when you finish with a conversation, then `provider.forceFlush()` before the process exits.
 
-`metadata_only` ships no prompt, completion, or tool payload. Metrics and logs from the coding-agent entry are not part of this path. Time to first token is recorded: the extension wraps the harness's `Models` object through `HookApi.models` and watches the normalized event stream, so `pi.llm_request` carries `gen_ai.response.time_to_first_chunk` (1.43).
+`metadata_only` ships no prompt, completion, or tool payload. Metrics and logs from the coding-agent entry are not part of this path. Time to first token is recorded: the extension wraps the harness's `Models` object through `HookApi.models` and watches the normalized event stream, so `pi.llm_request` carries `gen_ai.response.time_to_first_chunk` (1.43 and `genai-0.1`).
 
 ## Pi Roam
 
@@ -104,7 +106,7 @@ The same folder is a Pi Roam plugin (`plugin.json`, `src/worker.ts`). Add it as 
 pi-roam plugin install git:github.com/stnly/pi-otel@v0.5.0
 ```
 
-The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token comes from wrapping the harness's `Models` object and watching the normalized event stream for the first content event; the `start` event is skipped because providers push it when response headers arrive, which measures TTFB rather than the first token. It records `gen_ai.client.operation.time_to_first_chunk` in the 1.43 dialect and `pi.llm.time_to_first_token` in 1.36/1.37, plus the same `gen_ai.response.time_to_first_chunk` span attribute as the coding-agent path. The wrapper leaves the host telemetry context untouched, so pi-ai's `pi.ai.*` spans and events are not emitted; the LLM span carries only `gen_ai.*` data. Durable's `pi.durable.*` and Chord's spans remain no-op in Pi Roam until it passes a host telemetry adapter. `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
+The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token comes from wrapping the harness's `Models` object and watching the normalized event stream for the first content event; the `start` event is skipped because providers push it when response headers arrive, which measures TTFB rather than the first token. It records `gen_ai.client.operation.time_to_first_chunk` in 1.43, `gen_ai.client.inference.time_to_first_chunk` in `genai-0.1`, and `pi.llm.time_to_first_token` in 1.36/1.37, plus the same `gen_ai.response.time_to_first_chunk` span attribute as the coding-agent path. The wrapper leaves the host telemetry context untouched, so pi-ai's `pi.ai.*` spans and events are not emitted; the LLM span carries only `gen_ai.*` data. Durable's `pi.durable.*` and Chord's spans remain no-op in Pi Roam until it passes a host telemetry adapter. `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
 
 ## Quick start
 
@@ -186,7 +188,7 @@ Sources, highest precedence first:
 }
 ```
 
-`protocol` accepts `grpc`, `http/protobuf`, or `http/json`. `captureContent` accepts `metadata_only`, `no_tool_content`, or `full`; unrecognized values resolve to `metadata_only`, and an unset value defaults to `full`. `semconv` names the semantic-conventions release whose GenAI attribute set is emitted: `1.43` (default) writes the registry set — `gen_ai.provider.name`, the registry usage-attribute names (`gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `gen_ai.usage.reasoning.output_tokens`), `gen_ai.request.stream`, `gen_ai.response.time_to_first_chunk`, and the `gen_ai.client.operation.time_to_first_chunk` metric — with `gen_ai.usage.cache_write_1h_input_tokens` and `gen_ai.usage.cost_usd` as documented extension-specific extras; `1.37` writes the 2025-10 rename set with the historical underscore usage names; `1.36` writes the pre-rename `gen_ai.system` key and the message span events for backends that have not migrated. Each dialect emits exactly its own set, with no dual-write. `sampleRatio` is a float in [0, 1]; 1.0 means no sampling. `selfLogs` controls whether the extension emits its own `pi.*` lifecycle log records. `diagLogLevel` routes the OpenTelemetry SDK's internal diagnostics to stderr (default `none`).
+`protocol` accepts `grpc`, `http/protobuf`, or `http/json`. `captureContent` accepts `metadata_only`, `no_tool_content`, or `full`; unrecognized values resolve to `metadata_only`, and an unset value defaults to `full`. `semconv` names the semantic-conventions release whose GenAI attribute set is emitted: `1.43` (default) writes the registry set — `gen_ai.provider.name`, the registry usage-attribute names (`gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `gen_ai.usage.reasoning.output_tokens`), `gen_ai.request.stream`, `gen_ai.response.time_to_first_chunk`, and the `gen_ai.client.operation.time_to_first_chunk` metric — with `gen_ai.usage.cache_write_1h_input_tokens` and `gen_ai.usage.cost_usd` as documented extension-specific extras; `genai-0.1` (or `genai-0.1.0`) follows semantic-conventions-genai v0.1.0: `gen_ai.client.inference.*` metrics, `gen_ai.usage.cache_write.input_tokens`, `gen_ai.conversation.compacted`, `gen_ai.execute_tool.duration`, and the `gen_ai.invoke_agent.*` metrics; `1.37` writes the 2025-10 rename set with the historical underscore usage names; `1.36` writes the pre-rename `gen_ai.system` key and the message span events for backends that have not migrated. Each dialect emits exactly its own set, with no dual-write. `sampleRatio` is a float in [0, 1]; 1.0 means no sampling. `selfLogs` controls whether the extension emits its own `pi.*` lifecycle log records. `diagLogLevel` routes the OpenTelemetry SDK's internal diagnostics to stderr (default `none`).
 
 ### Environment variables
 
@@ -196,7 +198,7 @@ Standard OTel, honored verbatim:
 
 Extension-specific:
 
-`PI_OTEL_ENABLED`, `PI_OTEL_DISABLED`, `PI_OTEL_CAPTURE_CONTENT`, `PI_OTEL_SAMPLE_RATIO`, `PI_OTEL_SEMCONV` (accepts `1.36`, `1.37`, or `1.43`), `PI_OTEL_TRACES`, `PI_OTEL_METRICS`, `PI_OTEL_LOGS`, `PI_OTEL_SELF_LOGS`, `PI_OTEL_DIAG_LOG_LEVEL`, `PI_OTEL_SHUTDOWN_TIMEOUT_MS`, `PI_OTEL_PARENT_SESSION_ID` (links a subagent child session to its orchestrating session as `pi.session.parent_id`; `PI_SUBAGENT_PARENT_SESSION` is honored as an alternate name). Per-signal exporter env vars `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, and `OTEL_LOGS_EXPORTER` accept `otlp`, `console`, and `none` (comma-separated).
+`PI_OTEL_ENABLED`, `PI_OTEL_DISABLED`, `PI_OTEL_CAPTURE_CONTENT`, `PI_OTEL_SAMPLE_RATIO`, `PI_OTEL_SEMCONV` (accepts `1.36`, `1.37`, `1.43`, or `genai-0.1`), `PI_OTEL_TRACES`, `PI_OTEL_METRICS`, `PI_OTEL_LOGS`, `PI_OTEL_SELF_LOGS`, `PI_OTEL_DIAG_LOG_LEVEL`, `PI_OTEL_SHUTDOWN_TIMEOUT_MS`, `PI_OTEL_PARENT_SESSION_ID` (links a subagent child session to its orchestrating session as `pi.session.parent_id`; `PI_SUBAGENT_PARENT_SESSION` is honored as an alternate name). Per-signal exporter env vars `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, and `OTEL_LOGS_EXPORTER` accept `otlp`, `console`, and `none` (comma-separated).
 
 Per-signal exporter tokens and the `DELTA` metric default are described above. `tracesExportInterval` and `logsExportInterval` set each signal's batch processor `scheduledDelayMillis`. `metricExportInterval` sets the metric reader's export interval.
 

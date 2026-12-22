@@ -98,7 +98,7 @@ function recordOnce(rt: TelemetryRuntime, i: number) {
   // Metric: counter add + histogram record give the periodic reader data to
   // export on every tick.
   rt.metrics?.toolCalls.add(1, { "probe.i": i });
-  rt.metrics?.tokenUsage.record(i + 1, { "gen_ai.usage.token.type": "output" });
+  rt.metrics?.tokenUsage?.record(i + 1, { "gen_ai.usage.token.type": "output" });
 
   // Log: a fresh record per call so the BatchLogRecordProcessor buffer is non-empty.
   emitLog(rt.logger, "pi.stall_probe", "info", `probe ${i}`, { "probe.i": i });
@@ -192,7 +192,7 @@ describe("periodic export does not stall after the first batch", () => {
       await new Promise((resolve) => {
         const refd = setInterval(() => {
           rt.metrics?.toolCalls.add(1, { "probe.i": i++ });
-          rt.metrics?.tokenUsage.record(1, { "gen_ai.usage.token.type": "input" });
+          rt.metrics?.tokenUsage?.record(1, { "gen_ai.usage.token.type": "input" });
           if (i >= 8) { clearInterval(refd); resolve(undefined); }
         }, Math.floor(EXPORT_INTERVAL_MS / 2));
       });

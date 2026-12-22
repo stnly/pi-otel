@@ -55,6 +55,19 @@ import {
 } from "@opentelemetry/sdk-trace-base";
 import {
   METRIC_COMPACTION_COUNT,
+  METRIC_GEN_AI_EXECUTE_TOOL_DURATION,
+  METRIC_GEN_AI_INFERENCE_DURATION,
+  METRIC_GEN_AI_INFERENCE_INPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK,
+  METRIC_GEN_AI_INFERENCE_USAGE_CACHE_READ_INPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_USAGE_CACHE_WRITE_INPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_USAGE_INPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_USAGE_OUTPUT_TOKENS,
+  METRIC_GEN_AI_INFERENCE_USAGE_REASONING_OUTPUT_TOKENS,
+  METRIC_GEN_AI_INVOKE_AGENT_DURATION,
+  METRIC_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS,
+  METRIC_GEN_AI_INVOKE_AGENT_TOOL_CALLS,
   METRIC_GEN_AI_TIME_TO_FIRST_CHUNK,
   METRIC_LLM_TIME_TO_COMPLETION,
   METRIC_LLM_TTFT,
@@ -194,25 +207,24 @@ export function buildRoamTelemetry(cfg: ResolvedConfig, version: string): RoamTe
 
 function createTraceMetrics(provider: ApiMeterProvider, version: string, semconv: ResolvedConfig["semconv"]): TraceMetrics {
   const meter = provider.getMeter("pi-otel", version);
-  return {
-    opDuration: meter.createHistogram(METRIC_OP_DURATION, {
+  const genai01 = semconv === "genai-0.1";
+  const ttftName = genai01
+    ? METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK
+    : semconv === "1.43"
+      ? METRIC_GEN_AI_TIME_TO_FIRST_CHUNK
+      : METRIC_LLM_TTFT;
+  const metrics: TraceMetrics = {
+    opDuration: meter.createHistogram(genai01 ? METRIC_GEN_AI_INFERENCE_DURATION : METRIC_OP_DURATION, {
       description: "Duration of GenAI client operations",
       unit: "s",
     }),
-    timeToFirstToken: meter.createHistogram(
-      semconv === "1.43" ? METRIC_GEN_AI_TIME_TO_FIRST_CHUNK : METRIC_LLM_TTFT,
-      {
-        description: "Time from request start to the first streamed content chunk",
-        unit: "s",
-      },
-    ),
+    timeToFirstToken: meter.createHistogram(ttftName, {
+      description: "Time from request start to the first streamed content chunk",
+      unit: "s",
+    }),
     timeToCompletion: meter.createHistogram(METRIC_LLM_TIME_TO_COMPLETION, {
       description: "Duration of LLM operations from request start to completion",
       unit: "s",
-    }),
-    tokenUsage: meter.createHistogram(METRIC_TOKEN_USAGE, {
-      description: "Number of tokens used in GenAI client operations",
-      unit: "{token}",
     }),
     toolCalls: meter.createCounter(METRIC_TOOL_CALLS, {
       description: "Total number of tool calls invoked by the agent",
@@ -239,6 +251,58 @@ function createTraceMetrics(provider: ApiMeterProvider, version: string, semconv
       unit: "s",
     }),
   };
+  if (genai01) {
+    metrics.inputTokenUsage = meter.createHistogram(METRIC_GEN_AI_INFERENCE_INPUT_TOKENS, {
+      description: "Input tokens per inference operation",
+      unit: "{token}",
+    });
+    metrics.outputTokenUsage = meter.createHistogram(METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS, {
+      description: "Output tokens per inference operation",
+      unit: "{token}",
+    });
+    metrics.usageInputTokens = meter.createCounter(METRIC_GEN_AI_INFERENCE_USAGE_INPUT_TOKENS, {
+      description: "Input tokens used, including cached tokens",
+      unit: "{token}",
+    });
+    metrics.usageOutputTokens = meter.createCounter(METRIC_GEN_AI_INFERENCE_USAGE_OUTPUT_TOKENS, {
+      description: "Output tokens used, including reasoning tokens",
+      unit: "{token}",
+    });
+    metrics.usageCacheReadInputTokens = meter.createCounter(METRIC_GEN_AI_INFERENCE_USAGE_CACHE_READ_INPUT_TOKENS, {
+      description: "Input tokens served from a provider-managed cache",
+      unit: "{token}",
+    });
+    metrics.usageCacheWriteInputTokens = meter.createCounter(METRIC_GEN_AI_INFERENCE_USAGE_CACHE_WRITE_INPUT_TOKENS, {
+      description: "Input tokens written to a provider-managed cache",
+      unit: "{token}",
+    });
+    metrics.usageReasoningOutputTokens = meter.createCounter(METRIC_GEN_AI_INFERENCE_USAGE_REASONING_OUTPUT_TOKENS, {
+      description: "Output tokens used for reasoning",
+      unit: "{token}",
+    });
+    metrics.toolDuration = meter.createHistogram(METRIC_GEN_AI_EXECUTE_TOOL_DURATION, {
+      description: "Duration of a single tool execution",
+      unit: "s",
+    });
+    metrics.agentDuration = meter.createHistogram(METRIC_GEN_AI_INVOKE_AGENT_DURATION, {
+      description: "End-to-end duration of a single agent invocation",
+      unit: "s",
+    });
+    metrics.agentInferenceCalls = meter.createHistogram(METRIC_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS, {
+      description: "Inference calls made during a single agent invocation",
+      unit: "{inference_call}",
+    });
+    metrics.agentToolCalls = meter.createHistogram(METRIC_GEN_AI_INVOKE_AGENT_TOOL_CALLS, {
+      description: "Tool calls made during a single agent invocation",
+      unit: "{tool_call}",
+    });
+  } else {
+    metrics.tokenUsage = meter.createHistogram(METRIC_TOKEN_USAGE, {
+      description: "Number of tokens used in GenAI client operations",
+      unit: "{token}",
+    });
+  }
+  return metrics;
 }
 
 function traceProcessors(cfg: ResolvedConfig): SpanProcessor[] {

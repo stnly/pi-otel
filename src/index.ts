@@ -272,6 +272,7 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_compact", async (event, _ctx) => {
+    tracker?.noteCompacted();
     const attrs: Record<string, string | number | boolean> = {
       "pi.compaction.from_extension": Boolean(event.fromExtension),
       "pi.compaction.reason": event.reason,

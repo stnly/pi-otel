@@ -37,12 +37,15 @@ import {
 // than from @earendil-works/pi-ai, which is a transitive dep of pi-coding-agent
 // and not guaranteed to resolve from an extension's own node_modules.
 import {
+  ATTR_GEN_AI_AGENT_INVOCATION_ROOT,
   ATTR_GEN_AI_AGENT_NAME,
   ATTR_GEN_AI_CACHE_CREATION_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_READ_TOKENS,
   ATTR_GEN_AI_CACHE_WRITE_1H_TOKENS,
+  ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
   ATTR_GEN_AI_CACHE_WRITE_TOKENS,
+  ATTR_GEN_AI_CONVERSATION_COMPACTED,
   ATTR_GEN_AI_COST_USD,
   ATTR_GEN_AI_INPUT_MESSAGES,
   ATTR_GEN_AI_INPUT_TOKENS,
@@ -60,6 +63,7 @@ import {
   ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
   ATTR_GEN_AI_SYSTEM,
   ATTR_GEN_AI_SYSTEM_PROMPT_HASH,
+  ATTR_GEN_AI_TOKEN_MODALITY,
   ATTR_GEN_AI_TOKEN_TYPE,
   GEN_AI_SYSTEM,
   ATTR_GEN_AI_TOOL_CALL_ARGUMENTS,
@@ -201,6 +205,11 @@ export class SpanTracker {
   private interactionTurnCount = 0;
   /** Tools in the current interaction (reset each startInteraction). */
   private interactionToolCount = 0;
+  /** LLM calls in the current interaction, for gen_ai.invoke_agent.inference_calls. */
+  private interactionLlmCount = 0;
+  private interactionModel: string | undefined = undefined;
+  /** Set once a compaction runs; genai-0.1 stamps gen_ai.conversation.compacted on later LLM spans. */
+  private compacted = false;
   /** Session-lifetime turn total (never reset until endSession). */
   private sessionTurnCount = 0;
   /** Session-lifetime tool total (never reset until endSession). */
@@ -230,6 +239,7 @@ export class SpanTracker {
   // ---------------------------------------------------------------- sessions
   startSession(reason?: SessionReason, parentId?: string): void {
     if (this.session) this.endSession();
+    this.compacted = false;
     this.sessionStartMs = this.now();
     const attrs = this.commonAttrs();
     if (reason !== undefined) {
@@ -357,6 +367,8 @@ export class SpanTracker {
     this.interactionCount++;
     this.interactionTurnCount = 0;
     this.interactionToolCount = 0;
+    this.interactionLlmCount = 0;
+    this.interactionModel = undefined;
     this.pendingInput = [];
     const attrs = this.commonAttrs();
     attrs[ATTR_PI_INTERACTION_ID] = this.interactionCount;
@@ -396,10 +408,40 @@ export class SpanTracker {
       span.setAttribute(ATTR_PI_TOOL_COUNT, this.interactionToolCount);
       this.setStatusFromError(span, opts.error);
       span.end();
+      this.recordAgentMetrics(opts);
       this.interaction = null;
       this.interactionStartMs = 0;
       this.pendingInput = [];
     }
+  }
+
+  /** genai-0.1 agent invocation metrics for one interaction. */
+  private recordAgentMetrics(opts: { reason?: string; cancelled?: boolean; error?: unknown }): void {
+    if (this.semconv !== "genai-0.1") return;
+    const m = this.opts.metrics();
+    if (!m || this.interactionStartMs <= 0) return;
+    const base = this.commonAttrs();
+    base[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+    base[ATTR_GEN_AI_AGENT_INVOCATION_ROOT] = true;
+    const durationAttrs: Attributes = { ...base, [ATTR_GEN_AI_OPERATION_NAME]: "invoke_agent" };
+    if (this.interactionModel) durationAttrs[ATTR_GEN_AI_REQUEST_MODEL] = this.interactionModel;
+    if (opts.cancelled) durationAttrs[ATTR_ERROR_TYPE] = "timeout";
+    else if (opts.error) {
+      const errName = opts.error instanceof Error ? opts.error.name : "Error";
+      const errMsg = opts.error instanceof Error ? opts.error.message : String(opts.error);
+      durationAttrs[ATTR_ERROR_TYPE] = categorizeThrownError(`${errName} ${errMsg}`, errName);
+    }
+    const callsAttrs: Attributes = { ...base, [ATTR_GEN_AI_OPERATION_NAME]: "invoke_agent" };
+    try {
+      m.agentDuration?.record((this.now() - this.interactionStartMs) / 1000, durationAttrs);
+      m.agentInferenceCalls?.record(this.interactionLlmCount, callsAttrs);
+      m.agentToolCalls?.record(this.interactionToolCount, callsAttrs);
+    } catch { /* best-effort */ }
+  }
+
+  /** Record that context compaction ran; genai-0.1 marks later LLM spans. */
+  noteCompacted(): void {
+    this.compacted = true;
   }
 
   // ------------------------------------------------------------------ turns
@@ -447,9 +489,14 @@ export class SpanTracker {
     if (requestModel) attrs[ATTR_GEN_AI_REQUEST_MODEL] = requestModel;
     // pi always consumes assistant responses as a stream; registry-defined
     // from semantic-conventions 1.43.
-    if (this.semconv === "1.43") {
+    if (this.semconv === "1.43" || this.semconv === "genai-0.1") {
       attrs[ATTR_GEN_AI_REQUEST_STREAM] = true;
     }
+    if (this.semconv === "genai-0.1" && this.compacted) {
+      attrs[ATTR_GEN_AI_CONVERSATION_COMPACTED] = true;
+    }
+    this.interactionLlmCount++;
+    if (requestModel) this.interactionModel = requestModel;
     const span = this.opts.tracer.startSpan(
       SPAN_LLM_REQUEST,
       { kind: SpanKind.CLIENT, attributes: attrs },
@@ -474,13 +521,14 @@ export class SpanTracker {
     if (!this.llm || message.role !== "assistant" || this.llm.firstTokenSeen) return;
     this.llm.firstTokenSeen = true;
     const elapsedSec = Number(process.hrtime.bigint() - this.llm.startNs) / 1e9;
-    const base: Attributes = this.commonAttrs();
+    const base = this.metricAttrs();
     if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
+    if (this.llm.providerSystem) base[this.providerNameKey()] = this.llm.providerSystem;
     try {
       this.opts.metrics()?.timeToFirstToken.record(elapsedSec, base);
     } catch { /* best-effort */ }
-    // Registry attribute (1.43, seconds) alongside the metric.
-    if (this.semconv === "1.43") {
+    // Registry attribute (1.43 and genai-0.1, seconds) alongside the metric.
+    if (this.semconv === "1.43" || this.semconv === "genai-0.1") {
       this.llm.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
     }
   }
@@ -489,7 +537,7 @@ export class SpanTracker {
     if (!this.llm || message.role !== "assistant" || this.llm.completionRecorded) return;
     this.llm.completionRecorded = true;
     const elapsedSec = Number(process.hrtime.bigint() - this.llm.startNs) / 1e9;
-    const base: Attributes = this.commonAttrs();
+    const base = this.metricAttrs();
     if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
     try {
       this.opts.metrics()?.timeToCompletion.record(elapsedSec, base);
@@ -668,6 +716,13 @@ export class SpanTracker {
    * names (cache_read, cache_creation for a provider-managed write,
    * reasoning.output_tokens). */
   private usageKeys(): { cacheRead: string; cacheWrite: string; reasoning: string } {
+    if (this.semconv === "genai-0.1") {
+      return {
+        cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
+        cacheWrite: ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS,
+        reasoning: ATTR_GEN_AI_REASONING_OUTPUT_TOKENS,
+      };
+    }
     if (this.semconv === "1.43") {
       return {
         cacheRead: ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS,
@@ -715,28 +770,46 @@ export class SpanTracker {
     const m = this.opts.metrics();
     if (!m) return;
     const elapsedSec = Number(process.hrtime.bigint() - this.llm.startNs) / 1e9;
-    const base: Attributes = this.commonAttrs();
+    const base = this.metricAttrs();
     if (this.llm.requestModel) base[ATTR_GEN_AI_REQUEST_MODEL] = this.llm.requestModel;
     if (this.llm.responseModel) base[ATTR_GEN_AI_RESPONSE_MODEL] = this.llm.responseModel;
+    if (this.llm.providerSystem) base[this.providerNameKey()] = this.llm.providerSystem;
+    if (this.semconv === "genai-0.1" && this.llm.lastErrorType) {
+      base[ATTR_ERROR_TYPE] = this.llm.lastErrorType;
+    }
     try {
       m.opDuration.record(elapsedSec, base);
-      // Input/output are always recorded when present (including zero). Cache
-      // and reasoning types only when positive so every request does not emit
-      // a stack of zero-valued series. The 1.43 dialect records only the
-      // registry's input/output token types on this metric; the cache and
-      // reasoning counts live in the span's gen_ai.usage.* attributes.
-      const recordTokens = (value: number | undefined, tokenType: string, requirePositive = false) => {
-        if (typeof value !== "number" || !Number.isFinite(value)) return;
-        if (requirePositive && value <= 0) return;
-        m.tokenUsage.record(value, { ...base, [ATTR_GEN_AI_TOKEN_TYPE]: tokenType });
-      };
-      recordTokens(this.llm.inputTokens, "input");
-      recordTokens(this.llm.outputTokens, "output");
-      if (this.semconv !== "1.43") {
-        recordTokens(this.llm.cacheReadTokens, "cache_read", true);
-        recordTokens(this.llm.cacheWriteTokens, "cache_write", true);
-        recordTokens(this.llm.cacheWrite1hTokens, "cache_write_1h", true);
-        recordTokens(this.llm.reasoningTokens, "reasoning", true);
+      if (this.semconv === "genai-0.1") {
+        const known = (value: number | undefined): value is number =>
+          typeof value === "number" && Number.isFinite(value);
+        const positive = (value: number | undefined): value is number => known(value) && value > 0;
+        m.inputTokenUsage?.record(this.llm.inputTokens ?? 0, base);
+        m.outputTokenUsage?.record(this.llm.outputTokens ?? 0, base);
+        const modalityAttrs: Attributes = { ...base, [ATTR_GEN_AI_TOKEN_MODALITY]: "unknown" };
+        if (positive(this.llm.inputTokens)) m.usageInputTokens?.add(this.llm.inputTokens, modalityAttrs);
+        if (positive(this.llm.outputTokens)) m.usageOutputTokens?.add(this.llm.outputTokens, modalityAttrs);
+        if (positive(this.llm.cacheReadTokens)) m.usageCacheReadInputTokens?.add(this.llm.cacheReadTokens, modalityAttrs);
+        if (positive(this.llm.cacheWriteTokens)) m.usageCacheWriteInputTokens?.add(this.llm.cacheWriteTokens, modalityAttrs);
+        if (positive(this.llm.reasoningTokens)) m.usageReasoningOutputTokens?.add(this.llm.reasoningTokens, base);
+      } else {
+        // Input/output are always recorded when present (including zero). Cache
+        // and reasoning types only when positive so every request does not emit
+        // a stack of zero-valued series. The 1.43 dialect records only the
+        // registry's input/output token types on this metric; the cache and
+        // reasoning counts live in the span's gen_ai.usage.* attributes.
+        const recordTokens = (value: number | undefined, tokenType: string, requirePositive = false) => {
+          if (typeof value !== "number" || !Number.isFinite(value)) return;
+          if (requirePositive && value <= 0) return;
+          m.tokenUsage?.record(value, { ...base, [ATTR_GEN_AI_TOKEN_TYPE]: tokenType });
+        };
+        recordTokens(this.llm.inputTokens, "input");
+        recordTokens(this.llm.outputTokens, "output");
+        if (this.semconv !== "1.43") {
+          recordTokens(this.llm.cacheReadTokens, "cache_read", true);
+          recordTokens(this.llm.cacheWriteTokens, "cache_write", true);
+          recordTokens(this.llm.cacheWrite1hTokens, "cache_write_1h", true);
+          recordTokens(this.llm.reasoningTokens, "reasoning", true);
+        }
       }
     } catch { /* best-effort */ }
   }
@@ -831,7 +904,14 @@ export class SpanTracker {
       const attrs: Attributes = this.commonAttrs();
       attrs[ATTR_GEN_AI_TOOL_NAME] = slot.name;
       if (isError) attrs[ATTR_ERROR_TYPE] = "tool_error";
-      this.opts.metrics()?.toolCalls.add(1, attrs);
+      const m = this.opts.metrics();
+      m?.toolCalls.add(1, attrs);
+      if (this.semconv === "genai-0.1") {
+        m?.toolDuration?.record(elapsedMs / 1000, {
+          ...attrs,
+          [ATTR_GEN_AI_AGENT_NAME]: GEN_AI_SYSTEM,
+        });
+      }
     } catch { /* noop */ }
   }
 
@@ -913,6 +993,16 @@ export class SpanTracker {
   /** Tool args/results are captured only in full mode. */
   private shouldCaptureToolContent(): boolean {
     return this.opts.captureContent === "full";
+  }
+
+  /** Base metric attributes; genai-0.1 requires operation and agent names. */
+  private metricAttrs(): Attributes {
+    const attrs = this.commonAttrs();
+    if (this.semconv === "genai-0.1") {
+      attrs[ATTR_GEN_AI_OPERATION_NAME] = OP_NAME_CHAT;
+      attrs[ATTR_GEN_AI_AGENT_NAME] = GEN_AI_SYSTEM;
+    }
+    return attrs;
   }
 
   /** The dialect's provider identity attribute key. */

@@ -53,7 +53,18 @@ export function recordingMetricsOf(r: RecordingMetrics): Metrics {
     timeToFirstToken: r.histogram("ttft"),
     timeToCompletion: r.histogram("completion"),
     tokenUsage: r.histogram("tokens"),
+    inputTokenUsage: r.histogram("inputTokens"),
+    outputTokenUsage: r.histogram("outputTokens"),
+    usageInputTokens: r.counter("usageInput"),
+    usageOutputTokens: r.counter("usageOutput"),
+    usageCacheReadInputTokens: r.counter("usageCacheRead"),
+    usageCacheWriteInputTokens: r.counter("usageCacheWrite"),
+    usageReasoningOutputTokens: r.counter("usageReasoning"),
     toolCalls: r.counter("toolcalls"),
+    toolDuration: r.histogram("toolDuration"),
+    agentDuration: r.histogram("agentDuration"),
+    agentInferenceCalls: r.histogram("agentInferenceCalls"),
+    agentToolCalls: r.histogram("agentToolCalls"),
     sessionDuration: r.histogram("sdur"),
     promptCount: r.counter("prompts"),
     turnCount: r.counter("turns"),
@@ -106,7 +117,7 @@ export function harnessConfig(overrides: Partial<ResolvedConfig> = {}): Resolved
 }
 
 export function makeHarness(
-  opts: { captureContent?: "metadata_only" | "no_tool_content" | "full"; semconv?: "1.36" | "1.37" | "1.43" } = {},
+  opts: { captureContent?: "metadata_only" | "no_tool_content" | "full"; semconv?: "1.36" | "1.37" | "1.43" | "genai-0.1" } = {},
 ): Harness {
   const captureContent = opts.captureContent ?? "full";
 

@@ -22,7 +22,7 @@ interface MetricRecord {
   attrs: Attributes;
 }
 
-function setup() {
+function setup(semconv: "1.36" | "1.37" | "1.43" | "genai-0.1" = "1.43") {
   const exporter = new InMemorySpanExporter();
   const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
   const tracer = provider.getTracer("pi-otel-test");
@@ -36,7 +36,18 @@ function setup() {
     timeToFirstToken: instrument("timeToFirstToken"),
     timeToCompletion: instrument("timeToCompletion"),
     tokenUsage: instrument("tokenUsage"),
+    inputTokenUsage: instrument("inputTokenUsage"),
+    outputTokenUsage: instrument("outputTokenUsage"),
+    usageInputTokens: instrument("usageInputTokens"),
+    usageOutputTokens: instrument("usageOutputTokens"),
+    usageCacheReadInputTokens: instrument("usageCacheReadInputTokens"),
+    usageCacheWriteInputTokens: instrument("usageCacheWriteInputTokens"),
+    usageReasoningOutputTokens: instrument("usageReasoningOutputTokens"),
     toolCalls: instrument("toolCalls"),
+    toolDuration: instrument("toolDuration"),
+    agentDuration: instrument("agentDuration"),
+    agentInferenceCalls: instrument("agentInferenceCalls"),
+    agentToolCalls: instrument("agentToolCalls"),
     promptCount: instrument("promptCount"),
     turnCount: instrument("turnCount"),
     turnCancellations: instrument("turnCancellations"),
@@ -55,6 +66,7 @@ function setup() {
     tracer,
     metrics,
     logger,
+    semconv,
     sessionId: "session-1",
     cwd: "/work",
   });
@@ -208,6 +220,59 @@ test("llm errors log and aborted responses bump cancellations", async () => {
       api,
     );
     assert.equal(records.find((r) => r.instrument === "turnCancellations")?.value, 1);
+  } finally {
+    await close();
+  }
+});
+
+
+test("genai-0.1 dialect records v0.1.0 attributes and metrics", async () => {
+  const { handlers, api, records, exporter, close } = setup("genai-0.1");
+  try {
+    handlers.session.start();
+    handlers.compaction.beforeCompact({ reason: "threshold" }, api);
+    handlers.generation.beforeRequest({ messages: [{ role: "user" }] }, api);
+    handlers.generation.beforeProviderRequest({ model: { id: "m1", provider: "p1" } }, api);
+    handlers.tool.beforeTool({ id: "c1", name: "read", arguments: {} }, api);
+    handlers.tool.afterTool({ id: "c1", name: "read", arguments: {} }, { isError: false }, api);
+    handlers.generation.afterResponse(
+      {
+        provider: "p1",
+        model: "m1",
+        stopReason: "stop",
+        content: [],
+        usage: { input: 10, output: 4, cacheRead: 2, cacheWrite: 3, reasoning: 1 },
+      },
+      api,
+    );
+    handlers.endConversation("conv-1");
+
+    const llm = exporter.getFinishedSpans().find((span) => span.name === "pi.llm_request");
+    assert.ok(llm);
+    assert.equal(llm.attributes["gen_ai.conversation.compacted"], true);
+    assert.equal(llm.attributes["gen_ai.request.stream"], true);
+    assert.equal(llm.attributes["gen_ai.usage.cache_write.input_tokens"], 3);
+    assert.equal(llm.attributes["gen_ai.usage.cache_creation.input_tokens"], undefined);
+
+    const by = (name: string) => records.filter((r) => r.instrument === name);
+    assert.equal(by("tokenUsage").length, 0, "old token.usage is not recorded");
+    assert.equal(by("opDuration")[0]?.attrs["gen_ai.operation.name"], "chat");
+    assert.equal(by("opDuration")[0]?.attrs["gen_ai.provider.name"], "p1");
+    assert.equal(by("inputTokenUsage")[0]?.value, 10);
+    assert.equal(by("outputTokenUsage")[0]?.value, 4);
+    assert.equal(by("usageInputTokens")[0]?.value, 10);
+    assert.equal(by("usageInputTokens")[0]?.attrs["gen_ai.token.modality"], "unknown");
+    assert.equal(by("usageOutputTokens")[0]?.value, 4);
+    assert.equal(by("usageCacheReadInputTokens")[0]?.value, 2);
+    assert.equal(by("usageCacheWriteInputTokens")[0]?.value, 3);
+    assert.equal(by("usageReasoningOutputTokens")[0]?.value, 1);
+    assert.equal(by("usageReasoningOutputTokens")[0]?.attrs["gen_ai.token.modality"], undefined);
+    assert.ok((by("toolDuration")[0]?.value ?? -1) >= 0);
+    assert.equal(by("toolDuration")[0]?.attrs["gen_ai.tool.name"], "read");
+    assert.equal(by("agentDuration").length, 1);
+    assert.equal(by("agentDuration")[0]?.attrs["gen_ai.operation.name"], "invoke_agent");
+    assert.equal(by("agentInferenceCalls")[0]?.value, 1);
+    assert.equal(by("agentToolCalls")[0]?.value, 1);
   } finally {
     await close();
   }

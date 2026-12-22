@@ -58,6 +58,12 @@ export const ATTR_GEN_AI_REASONING_TOKENS = "gen_ai.usage.reasoning_tokens";
 export const ATTR_GEN_AI_CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read.input_tokens";
 export const ATTR_GEN_AI_CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation.input_tokens";
 export const ATTR_GEN_AI_REASONING_OUTPUT_TOKENS = "gen_ai.usage.reasoning.output_tokens";
+// genai-0.1 dialect: semantic-conventions-genai v0.1.0 renamed cache_creation
+// to cache_write.
+export const ATTR_GEN_AI_CACHE_WRITE_INPUT_TOKENS = "gen_ai.usage.cache_write.input_tokens";
+export const ATTR_GEN_AI_CONVERSATION_COMPACTED = "gen_ai.conversation.compacted";
+export const ATTR_GEN_AI_TOKEN_MODALITY = "gen_ai.token.modality";
+export const ATTR_GEN_AI_AGENT_INVOCATION_ROOT = "gen_ai.agent.invocation.root";
 // No registry release defines a cost attribute; extension-specific, all dialects.
 export const ATTR_GEN_AI_COST_USD = "gen_ai.usage.cost_usd";
 // Streaming: registry-defined from 1.43 (gen_ai.request.stream, seconds-valued
@@ -139,6 +145,21 @@ export const spanToolName = (name: string): string => `pi.tool.${name}`;
 export const METRIC_OP_DURATION = "gen_ai.client.operation.duration";
 export const METRIC_TOKEN_USAGE = "gen_ai.client.token.usage";
 export const METRIC_GEN_AI_TIME_TO_FIRST_CHUNK = "gen_ai.client.operation.time_to_first_chunk";
+// genai-0.1 dialect (semantic-conventions-genai v0.1.0). Inference moved off
+// gen_ai.client.operation.duration and gen_ai.client.token.usage.
+export const METRIC_GEN_AI_INFERENCE_DURATION = "gen_ai.client.inference.duration";
+export const METRIC_GEN_AI_INFERENCE_INPUT_TOKENS = "gen_ai.client.inference.operation.input_tokens";
+export const METRIC_GEN_AI_INFERENCE_OUTPUT_TOKENS = "gen_ai.client.inference.operation.output_tokens";
+export const METRIC_GEN_AI_INFERENCE_TIME_TO_FIRST_CHUNK = "gen_ai.client.inference.time_to_first_chunk";
+export const METRIC_GEN_AI_INFERENCE_USAGE_INPUT_TOKENS = "gen_ai.client.inference.usage.input_tokens";
+export const METRIC_GEN_AI_INFERENCE_USAGE_OUTPUT_TOKENS = "gen_ai.client.inference.usage.output_tokens";
+export const METRIC_GEN_AI_INFERENCE_USAGE_CACHE_READ_INPUT_TOKENS = "gen_ai.client.inference.usage.cache_read.input_tokens";
+export const METRIC_GEN_AI_INFERENCE_USAGE_CACHE_WRITE_INPUT_TOKENS = "gen_ai.client.inference.usage.cache_write.input_tokens";
+export const METRIC_GEN_AI_INFERENCE_USAGE_REASONING_OUTPUT_TOKENS = "gen_ai.client.inference.usage.reasoning.output_tokens";
+export const METRIC_GEN_AI_EXECUTE_TOOL_DURATION = "gen_ai.execute_tool.duration";
+export const METRIC_GEN_AI_INVOKE_AGENT_DURATION = "gen_ai.invoke_agent.duration";
+export const METRIC_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS = "gen_ai.invoke_agent.inference_calls";
+export const METRIC_GEN_AI_INVOKE_AGENT_TOOL_CALLS = "gen_ai.invoke_agent.tool_calls";
 
 // pi-namespaced metrics. pi.llm.time_to_first_token is the 1.36/1.37 dialect's
 // name for time-to-first-chunk (no registry metric existed in those releases);

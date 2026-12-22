@@ -43,6 +43,40 @@ describe("createMetrics instrument names", () => {
     }
   });
 
+  test("genai-0.1 uses the v0.1.0 inference, tool and agent metrics", () => {
+    const p = new RecordingMeterProvider();
+    createMetrics(p, "genai-0.1");
+    for (const name of [
+      "gen_ai.client.inference.duration",
+      "gen_ai.client.inference.operation.input_tokens",
+      "gen_ai.client.inference.operation.output_tokens",
+      "gen_ai.client.inference.time_to_first_chunk",
+      "gen_ai.execute_tool.duration",
+      "gen_ai.invoke_agent.duration",
+      "gen_ai.invoke_agent.inference_calls",
+      "gen_ai.invoke_agent.tool_calls",
+    ]) {
+      assert.ok(p.histograms.includes(name), name);
+    }
+    for (const name of [
+      "gen_ai.client.inference.usage.input_tokens",
+      "gen_ai.client.inference.usage.output_tokens",
+      "gen_ai.client.inference.usage.cache_read.input_tokens",
+      "gen_ai.client.inference.usage.cache_write.input_tokens",
+      "gen_ai.client.inference.usage.reasoning.output_tokens",
+    ]) {
+      assert.ok(p.counters.includes(name), name);
+    }
+    for (const old of [
+      "gen_ai.client.operation.duration",
+      "gen_ai.client.token.usage",
+      "gen_ai.client.operation.time_to_first_chunk",
+      "gen_ai.client.inference.operation.input_tokens_unused",
+    ]) {
+      assert.equal(p.histograms.includes(old), false, old);
+    }
+  });
+
   test("returns null without a provider", () => {
     assert.equal(createMetrics(null), null);
     assert.equal(createMetrics(undefined, "1.43"), null);
