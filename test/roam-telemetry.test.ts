@@ -8,6 +8,13 @@ import { test } from "node:test";
 import type { Attributes } from "@opentelemetry/api";
 import type { Logger, LogRecord } from "@opentelemetry/api-logs";
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import {
+  ATTR_GEN_AI_PROVIDER_NAME,
+  ATTR_GEN_AI_REQUEST_MODEL,
+  ATTR_GEN_AI_REQUEST_STREAM,
+  ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
+  EVENT_GEN_AI_FIRST_TOKEN,
+} from "../src/attrs.ts";
 import { createTraceHandlers, type TraceHookApi, type TraceMetrics } from "../src/trace-core.ts";
 
 interface MetricRecord {
@@ -27,6 +34,7 @@ function setup() {
   });
   const metrics = {
     opDuration: instrument("opDuration"),
+    timeToFirstToken: instrument("timeToFirstToken"),
     timeToCompletion: instrument("timeToCompletion"),
     tokenUsage: instrument("tokenUsage"),
     toolCalls: instrument("toolCalls"),
@@ -56,6 +64,7 @@ function setup() {
     api,
     records,
     logs,
+    exporter,
     advance: (ms: number) => {
       now += ms;
     },
@@ -123,6 +132,47 @@ test("tool, error, compaction and session events record metrics and logs", async
 
     const events = logs.map((l) => l.attributes?.["event.name"]);
     assert.deepEqual(events, ["pi.session.start", "pi.tool.error", "pi.session.compact", "pi.session.end"]);
+  } finally {
+    await close();
+  }
+});
+
+test("first content event on the model stream records time to first token", async () => {
+  const { handlers, api, records, exporter, close } = setup();
+  try {
+    const events: unknown[] = [];
+    const stream = {
+      push(event: unknown) {
+        events.push(event);
+      },
+      result: async () => undefined,
+    };
+    const models = {
+      streamSimple: (_model: unknown, _context: unknown, _options: unknown) => stream,
+    };
+    const apiWithModels = { ...api, models };
+    handlers.generation.beforeRequest({ messages: [{ role: "user" }] }, apiWithModels);
+    models.streamSimple({ id: "m1", provider: "p1" }, {}, {});
+    stream.push({ type: "start", partial: {} });
+    assert.equal(records.find((r) => r.instrument === "timeToFirstToken"), undefined, "start is TTFB, not TTFT");
+    handlers.generation.beforeProviderRequest({ model: { id: "m1", provider: "p1" } }, apiWithModels);
+    stream.push({ type: "text_start", contentIndex: 0, partial: {} });
+    stream.push({ type: "text_delta", contentIndex: 0, delta: "hi", partial: {} });
+    const ttft = records.filter((r) => r.instrument === "timeToFirstToken");
+    assert.equal(ttft.length, 1, "only the first content event records TTFT");
+    assert.ok((ttft[0]?.value ?? -1) >= 0);
+    assert.equal(ttft[0]?.attrs[ATTR_GEN_AI_PROVIDER_NAME], "p1");
+    assert.equal(ttft[0]?.attrs[ATTR_GEN_AI_REQUEST_MODEL], "m1");
+
+    handlers.generation.afterResponse(
+      { provider: "p1", model: "m1", stopReason: "stop", content: [] },
+      apiWithModels,
+    );
+    const span = exporter.getFinishedSpans().find((s) => s.name === "pi.llm_request");
+    assert.ok(span);
+    assert.equal(span.attributes[ATTR_GEN_AI_REQUEST_STREAM], true);
+    assert.ok(typeof span.attributes[ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK] === "number");
+    assert.ok(span.events.some((event) => event.name === EVENT_GEN_AI_FIRST_TOKEN));
   } finally {
     await close();
   }

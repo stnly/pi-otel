@@ -15,10 +15,16 @@
  *
  * When a host passes `metrics` and/or `logger`, the same hooks also record
  * the metrics and lifecycle logs the coding-agent tracker emits: operation
- * duration, token usage, time to completion, tool calls, prompt/turn counts,
- * cancellations, compactions, session duration, and the `pi.*` event logs.
- * Time to first token is not available because Durable's hooks see the final
- * assistant message, not streamed chunks.
+ * duration, token usage, time to first token, time to completion, tool calls,
+ * prompt/turn counts, cancellations, compactions, session duration, and the
+ * `pi.*` event logs.
+ *
+ * Durable's hooks only see the final assistant message, so time to first token
+ * comes from wrapping the host's `Models` object (read through `HookApi.models`
+ * in `beforeRequest`): the wrapper observes the normalized `AssistantMessageEvent`
+ * stream and fires on the first content event (`text_start`, `thinking_start`,
+ * `toolcall_start`, or a delta). The `start` event is skipped because providers
+ * push it when response headers arrive, which measures TTFB, not first token.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -44,7 +50,9 @@ import {
   ATTR_GEN_AI_REASONING_OUTPUT_TOKENS,
   ATTR_GEN_AI_REASONING_TOKENS,
   ATTR_GEN_AI_REQUEST_MODEL,
+  ATTR_GEN_AI_REQUEST_STREAM,
   ATTR_GEN_AI_RESPONSE_FINISH_REASONS,
+  ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
   ATTR_GEN_AI_RESPONSE_ID,
   ATTR_GEN_AI_RESPONSE_MODEL,
   ATTR_GEN_AI_TOKEN_TYPE,
@@ -56,6 +64,7 @@ import {
   ATTR_PI_CWD,
   ATTR_PI_SESSION_ID,
   ATTR_PI_TOOL_IS_ERROR,
+  EVENT_GEN_AI_FIRST_TOKEN,
   GEN_AI_SYSTEM,
   SPAN_LLM_REQUEST,
   clampAttr,
@@ -69,6 +78,7 @@ const ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id";
 /** The metric instruments the hooks record into (a subset of pi-otel's full set). */
 export interface TraceMetrics {
   readonly opDuration: Histogram;
+  readonly timeToFirstToken: Histogram;
   readonly timeToCompletion: Histogram;
   readonly tokenUsage: Histogram;
   readonly toolCalls: Counter;
@@ -102,6 +112,14 @@ export interface TraceHookApi {
   readonly conversationId: unknown;
   readonly taskId: unknown;
   now?(): number;
+  /** The host's `Models` object; generation calls `streamSimple` on it. */
+  readonly models?: TraceModels;
+}
+
+/** The slice of pi-ai's `Models` the TTFT wrapper needs. */
+export interface TraceModels {
+  streamSimple?(model: TraceModelRef, context: unknown, options?: unknown): unknown;
+  stream?(model: TraceModelRef, context: unknown, options?: unknown): unknown;
 }
 
 /** The assistant-message fields the LLM span records. */
@@ -138,10 +156,30 @@ export interface TraceToolResult {
 export interface TraceModelRef {
   readonly id?: string;
   readonly provider?: string;
+  readonly api?: string;
 }
 
 interface OpenLlm {
   span: Span;
+}
+
+interface PendingRequest {
+  readonly conversationId: string;
+  readonly taskId: string;
+  readonly key: string;
+  /** Monotonic start time (performance.now) of the request attempt. */
+  readonly startedAt: number;
+  readonly span?: Span;
+  provider?: string;
+  model?: string;
+}
+
+interface StreamRecord {
+  readonly provider?: string;
+  readonly model?: string;
+  seen: boolean;
+  confirmed: boolean;
+  request?: PendingRequest;
 }
 
 interface ConversationTrace {
@@ -218,6 +256,13 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
   const conversations = new Map<string, ConversationTrace>();
   /** Generation start times, keyed by conversation and task. */
   const starts = new Map<string, number>();
+  /** Monotonic start times, keyed like `starts`, for time to first token. */
+  const perfStarts = new Map<string, number>();
+  /** Requests that opened an LLM span and have not yet bound to a model stream. */
+  const pendingRequests: PendingRequest[] = [];
+  /** Model streams currently open, for binding to a request and first-token detection. */
+  const openStreams: StreamRecord[] = [];
+  const wrappedModels = new WeakSet<object>();
   /** Last model seen per conversation, for `pi.model.changed`. */
   const lastModels = new Map<string, string>();
   /** Last user-message count per conversation, for prompt counts. */
@@ -238,6 +283,98 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     if (options.sessionId) attrs[ATTR_PI_SESSION_ID] = options.sessionId;
     if (options.cwd) attrs[ATTR_PI_CWD] = options.cwd;
     return attrs;
+  };
+
+  const noteFirstToken = (record: StreamRecord): void => {
+    const request = record.request;
+    if (request?.span === undefined) return;
+    const elapsedSec = Math.max(0, (performance.now() - request.startedAt) / 1000);
+    const attrs = commonAttrs(request.conversationId);
+    if (record.provider !== undefined) attrs[ATTR_GEN_AI_PROVIDER_NAME] = record.provider;
+    if (record.model !== undefined) attrs[ATTR_GEN_AI_REQUEST_MODEL] = record.model;
+    try {
+      options.metrics?.timeToFirstToken.record(elapsedSec, attrs);
+    } catch {
+      /* best-effort */
+    }
+    if (semconv === "1.43") {
+      request.span.setAttribute(ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, elapsedSec);
+    }
+    request.span.addEvent(EVENT_GEN_AI_FIRST_TOKEN, { elapsed_s: elapsedSec } as Attributes);
+  };
+
+  const findLastStream = (match: (stream: StreamRecord) => boolean): StreamRecord | undefined => {
+    for (let index = openStreams.length - 1; index >= 0; index -= 1) {
+      const stream = openStreams[index];
+      if (stream !== undefined && match(stream)) return stream;
+    }
+    return undefined;
+  };
+
+  const removeOpenStream = (record: StreamRecord): void => {
+    const index = openStreams.indexOf(record);
+    if (index >= 0) openStreams.splice(index, 1);
+  };
+
+  const observeStreamEvent = (record: StreamRecord, event: unknown): void => {
+    const type = (event as { type?: unknown } | null)?.type;
+    if (type === "done" || type === "error") {
+      removeOpenStream(record);
+      return;
+    }
+    if (record.seen || typeof type !== "string" || type === "start") return;
+    record.seen = true;
+    noteFirstToken(record);
+  };
+
+  const observeStream = (stream: unknown, model: TraceModelRef): void => {
+    if (typeof stream !== "object" || stream === null) return;
+    const record: StreamRecord = {
+      provider: typeof model.provider === "string" ? model.provider : undefined,
+      model: typeof model.id === "string" ? model.id : undefined,
+      seen: false,
+      confirmed: false,
+    };
+    // Bind the oldest request waiting for a stream. Hosts with beforeProviderRequest
+    // confirm the binding with the model below; older Durable has no such hook.
+    const pending = pendingRequests.shift();
+    if (pending !== undefined) {
+      pending.provider = record.provider;
+      pending.model = record.model;
+      record.request = pending;
+    }
+    openStreams.push(record);
+    if (openStreams.length > 128) openStreams.splice(0, openStreams.length - 128);
+    const target = stream as { push?: (event: unknown) => unknown };
+    if (typeof target.push !== "function") return;
+    const originalPush = target.push.bind(stream);
+    try {
+      target.push = (event: unknown) => {
+        observeStreamEvent(record, event);
+        return originalPush(event);
+      };
+    } catch {
+      /* frozen stream: no time to first token */
+    }
+  };
+
+  const wrapModels = (models: TraceModels | undefined): void => {
+    if (models === undefined || typeof models !== "object" || models === null) return;
+    if (wrappedModels.has(models)) return;
+    wrappedModels.add(models);
+    for (const method of ["streamSimple", "stream"] as const) {
+      const original = models[method];
+      if (typeof original !== "function") continue;
+      try {
+        models[method] = function (this: unknown, model: TraceModelRef, context: unknown, options: unknown) {
+          const stream = original.call(this, model, context, options);
+          observeStream(stream, model);
+          return stream;
+        } as TraceModels[typeof method];
+      } catch {
+        /* frozen models object: no time to first token */
+      }
+    }
   };
 
   const emit = (eventName: string, severity: SeverityNumber, body: string, attrs: LogAttributes = {}): void => {
@@ -283,12 +420,21 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         if (capturePrompt && request.messages.length > 0) {
           attributes[ATTR_GEN_AI_INPUT_MESSAGES] = clampAttr(request.messages);
         }
+        if (semconv === "1.43") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
         const opened = start(conversationId, SPAN_LLM_REQUEST, attributes, SpanKind.CLIENT);
         opened.span.setAttribute("pi.durable.task_id", taskId);
         state.llm.set(taskId, opened);
 
         const key = `${conversationId}:${taskId}`;
         starts.set(key, api.now?.() ?? Date.now());
+        const startedAt = performance.now();
+        perfStarts.set(key, startedAt);
+        for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+          if (pendingRequests[index]?.key === key) pendingRequests.splice(index, 1);
+        }
+        pendingRequests.push({ conversationId, taskId, key, startedAt, span: opened.span });
+        if (pendingRequests.length > 128) pendingRequests.splice(0, pendingRequests.length - 128);
+        wrapModels(api.models);
         const attrs = commonAttrs(conversationId);
         try {
           options.metrics?.turnCount.add(1, attrs);
@@ -314,6 +460,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       },
       beforeProviderRequest(request, api) {
         const conversationId = String(api.conversationId);
+        const taskId = String(api.taskId);
         const model = request.model;
         if (typeof model?.id !== "string" || typeof model?.provider !== "string") return undefined;
         const current = `${model.provider}/${model.id}`;
@@ -323,6 +470,32 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
           if (previous !== undefined) attrs["pi.model.previous"] = previous;
           emit("pi.model.changed", SeverityNumber.INFO, `model changed: ${current}`, attrs);
           lastModels.set(conversationId, current);
+        }
+        // Confirm which open stream belongs to this request, so time to first
+        // token lands on the right conversation's LLM span even when several
+        // conversations stream at once.
+        const key = `${conversationId}:${taskId}`;
+        const record =
+          findLastStream(
+            (stream) =>
+              !stream.confirmed &&
+              stream.request?.conversationId === conversationId &&
+              stream.request.taskId === taskId,
+          ) ??
+          findLastStream(
+            (stream) => !stream.request && stream.provider === model.provider && stream.model === model.id,
+          );
+        if (record !== undefined) {
+          record.request = {
+            conversationId,
+            taskId,
+            key,
+            startedAt: perfStarts.get(key) ?? performance.now(),
+            span: conversations.get(conversationId)?.llm.get(taskId)?.span,
+            provider: model.provider,
+            model: model.id,
+          };
+          record.confirmed = true;
         }
         return undefined;
       },
@@ -338,6 +511,10 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         const key = `${conversationId}:${taskId}`;
         const started = starts.get(key);
         starts.delete(key);
+        perfStarts.delete(key);
+        for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+          if (pendingRequests[index]?.key === key) pendingRequests.splice(index, 1);
+        }
         const attrs = commonAttrs(conversationId);
         if (message.model) attrs[ATTR_GEN_AI_REQUEST_MODEL] = message.model;
         if (message.responseModel) attrs[ATTR_GEN_AI_RESPONSE_MODEL] = message.responseModel;
@@ -478,6 +655,9 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       for (const span of state.tools.values()) {
         span.setAttribute(ATTR_PI_CANCELLED, true);
         span.end();
+      }
+      for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+        if (pendingRequests[index]?.conversationId === conversationId) pendingRequests.splice(index, 1);
       }
     },
   };

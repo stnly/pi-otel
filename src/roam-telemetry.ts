@@ -55,7 +55,9 @@ import {
 } from "@opentelemetry/sdk-trace-base";
 import {
   METRIC_COMPACTION_COUNT,
+  METRIC_GEN_AI_TIME_TO_FIRST_CHUNK,
   METRIC_LLM_TIME_TO_COMPLETION,
+  METRIC_LLM_TTFT,
   METRIC_OP_DURATION,
   METRIC_PROMPT_COUNT,
   METRIC_SESSION_DURATION,
@@ -156,7 +158,7 @@ export function buildRoamTelemetry(cfg: ResolvedConfig, version: string): RoamTe
   if (traceProvider === undefined && meterProvider === undefined && loggerProvider === undefined) return null;
 
   const tracer = traceProvider?.getTracer("pi-otel", version) ?? trace.getTracer("pi-otel", version);
-  const metrics = meterProvider ? createTraceMetrics(meterProvider, version) : null;
+  const metrics = meterProvider ? createTraceMetrics(meterProvider, version, cfg.semconv) : null;
   const logger = loggerProvider ? loggerProvider.getLogger("pi-otel", version) : null;
 
   return {
@@ -190,13 +192,20 @@ export function buildRoamTelemetry(cfg: ResolvedConfig, version: string): RoamTe
   };
 }
 
-function createTraceMetrics(provider: ApiMeterProvider, version: string): TraceMetrics {
+function createTraceMetrics(provider: ApiMeterProvider, version: string, semconv: ResolvedConfig["semconv"]): TraceMetrics {
   const meter = provider.getMeter("pi-otel", version);
   return {
     opDuration: meter.createHistogram(METRIC_OP_DURATION, {
       description: "Duration of GenAI client operations",
       unit: "s",
     }),
+    timeToFirstToken: meter.createHistogram(
+      semconv === "1.43" ? METRIC_GEN_AI_TIME_TO_FIRST_CHUNK : METRIC_LLM_TTFT,
+      {
+        description: "Time from request start to the first streamed content chunk",
+        unit: "s",
+      },
+    ),
     timeToCompletion: meter.createHistogram(METRIC_LLM_TIME_TO_COMPLETION, {
       description: "Duration of LLM operations from request start to completion",
       unit: "s",

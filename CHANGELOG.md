@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Time to first token on the Pi Durable and Pi Roam paths. Durable's hooks only see the final assistant message, so `beforeRequest` wraps the host's `Models` object (through `HookApi.models`) and observes the normalized `AssistantMessageEvent` stream. The first content event (`text_start`, `thinking_start`, `toolcall_start`, or a delta) records `gen_ai.response.time_to_first_chunk` and the `gen_ai.first_token` event on `pi.llm_request`; the Pi Roam facet also records `gen_ai.client.operation.time_to_first_chunk` (1.43) or `pi.llm.time_to_first_token` (1.36/1.37). The `start` event is skipped because providers push it when response headers arrive, which measures TTFB rather than the first token. The 1.43 dialect also sets `gen_ai.request.stream=true` on the Durable LLM span.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

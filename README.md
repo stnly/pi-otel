@@ -92,7 +92,7 @@ registry.install(traces.extension);
 
 Generation hooks emit `pi.llm_request` (`gen_ai.operation.name=chat`, provider, model, finish reasons, usage). Tool hooks emit `pi.tool.<name>` as a sibling and link it to the model span that requested the call. The trace id is the first 32 hex chars of `sha256("pi-otel:" + conversationId)`. After a restart, `harness.resume()` continues the conversation and the next model call lands on that same trace. Spans still open when the process died are gone. Call `traces.endConversation(conversationId)` when you finish with a conversation, then `provider.forceFlush()` before the process exits.
 
-`metadata_only` ships no prompt, completion, or tool payload. Metrics and logs from the coding-agent entry are not part of this path.
+`metadata_only` ships no prompt, completion, or tool payload. Metrics and logs from the coding-agent entry are not part of this path. Time to first token is recorded: the extension wraps the harness's `Models` object through `HookApi.models` and watches the normalized event stream, so `pi.llm_request` carries `gen_ai.response.time_to_first_chunk` (1.43) and the `gen_ai.first_token` event.
 
 ## Pi Roam
 
@@ -102,7 +102,7 @@ The same folder is a Pi Roam plugin (`plugin.json`, `src/worker.ts`). Add it as 
 pi-roam plugin install git:github.com/stnly/pi-otel@v0.5.0
 ```
 
-The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token is not emitted because Durable's hooks see the final assistant message, not streamed chunks; `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
+The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token comes from wrapping the harness's `Models` object and watching the normalized event stream for the first content event; the `start` event is skipped because providers push it when response headers arrive, which measures TTFB rather than the first token. It records `gen_ai.client.operation.time_to_first_chunk` in the 1.43 dialect, `pi.llm.time_to_first_token` in 1.36/1.37, and the same span attribute and `gen_ai.first_token` event as the coding-agent path. `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
 
 ## Quick start
 
