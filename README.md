@@ -61,10 +61,10 @@ The reasoning behind each capability lives in [docs/capabilities.md](docs/capabi
 ## Install
 
 ```
-pi install git:github.com/stnly/pi-otel
+pi install git:github.com/stnly/pi-otel@v0.5.0
 ```
 
-Then `/reload` in pi, or restart.
+Pin a release tag with `@vX.Y.Z`; omit it to track `main`. Then `/reload` in pi, or restart.
 
 This package ships TypeScript source under `src/` and is loaded by pi via jiti. It is not a precompiled library API for general Node imports.
 
@@ -99,7 +99,7 @@ Generation hooks emit `pi.llm_request` (`gen_ai.operation.name=chat`, provider, 
 The same folder is a Pi Roam plugin (`plugin.json`, `src/worker.ts`). Add it as a plugin source:
 
 ```
-pi-roam plugin install ~/src/pi-otel
+pi-roam plugin install git:github.com/stnly/pi-otel@v0.5.0
 ```
 
 The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `pi.llm_request` and `pi.tool.<name>` spans, the hook-derivable metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token is not emitted because Durable's hooks see the final assistant message, not streamed chunks; `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
