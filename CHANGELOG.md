@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-23
+
+### Changed
+
+- OpenTelemetry JS SDK and exporters upgraded to the 3.x line (`sdk-trace`, `sdk-logs`, `sdk-metrics`, and `resources` 3.2.0; OTLP exporters 0.303.0; API 1.10.0; semantic-conventions 1.45.0).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
