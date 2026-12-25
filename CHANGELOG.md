@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `pi.turn` spans on the Pi Roam path. The worker facet binds the `afterRun` and `onRunEnd` generation hooks, so each run gets a turn span parented on the conversation trace with model and tool spans under it, `pi.turn.outcome` (`answered` | `unanswered`) and `pi.turn.reason` at the end, ERROR status on an unanswered run, and a `pi.answer.committed` event from `afterRun`. One run across a generation handover stays one turn. The `pi-durable` entry does not bind those hooks and keeps its flat span shape.
+- Missed-start synthesis in `trace-core.ts`: an `afterResponse` or `afterTool` whose start hook never ran opens the span (parented under the turn when enabled) tagged `pi.missing_start` instead of dropping the completion.
+- In-process Pi Roam harness test (`test/roam.integration.test.ts`). It loads the real plugin facets through `@earendil-works/pi-roam/v1/testing`, drives a tool round and a `no_model` failure with the faux model provider, and asserts turn spans, run outcomes, the privacy default and the final flush against a loopback collector. Skips when the optional peer is absent.
+
+### Changed
+
+- No default endpoint. `resolveConfig` no longer falls back to `http://localhost:4318`; with no environment or settings endpoint every OTLP signal resolves to off, so an unconfigured host or worker stays inert. An endpoint that is not an http(s) URL (or a bare `host:port` under gRPC) removes `otlp` from that signal's exporters instead of falling back to another source; a `console` exporter still works without an endpoint.
+- `OTEL_EXPORTER_OTLP_HEADERS` now attach per signal and only when the signal's endpoint origin matches the environment endpoint's origin for that signal. Settings `headers` always attach. `ResolvedConfig.headers` is replaced by `tracesHeaders`, `metricsHeaders`, and `logsHeaders`.
+- `session.end` (called from `WorkerRuntime.atEnd` on the Roam path) now closes every open model, tool and turn span as `pi.cancelled` before recording the session duration and flushing. Previously those spans were left unended and never exported.
+
+### Fixed
+
+- A model call abandoned before its response (a repeated `beforeRequest` attempt for the same task, or a handover that skipped `afterResponse`) is closed as `pi.orphaned` instead of left open.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed
