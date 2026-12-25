@@ -65,7 +65,7 @@ The reasoning behind each capability lives in [docs/capabilities.md](docs/capabi
 ## Install
 
 ```
-pi install git:github.com/stnly/pi-otel@v0.5.1
+pi install git:github.com/stnly/pi-otel@v0.6.0
 ```
 
 Pin a release tag with `@vX.Y.Z`; omit it to track `main`. Then `/reload` in pi, or restart.
@@ -105,7 +105,7 @@ Generation hooks emit `chat` (`gen_ai.operation.name=chat`, provider, model, fin
 The same folder is a Pi Roam plugin (`plugin.json`, `src/worker.ts`). Add it as a plugin source:
 
 ```
-pi-roam plugin install git:github.com/stnly/pi-otel@v0.5.1
+pi-roam plugin install git:github.com/stnly/pi-otel@v0.6.0
 ```
 
 The worker facet builds OTLP tracer, meter and logger providers from the same config the extension reads (`OTEL_*`, `PI_OTEL_*`, `~/.pi/agent/settings.json`'s `otel`), then contributes an always-installed Durable extension over the shared `trace-core.ts` handlers. It emits `chat` and `execute_tool <name>` spans (or `pi.llm_request` and `pi.tool.<name>` in older dialects), the hook-derivable metrics (`gen_ai.client.inference.*` in `genai-0.1.0`, `gen_ai.client.operation.*` in 1.43, plus `pi.llm.time_to_completion`, `pi.tool.calls`, `pi.prompt.count`, `pi.turn.count`, `pi.turn.cancellations`, `pi.compaction.count`, `pi.session.duration`), and `pi.*` lifecycle logs (`pi.session.start/end/compact`, `pi.model.changed`, `pi.input`, `pi.llm_request.error`, `pi.tool.error`). Time to first token comes from wrapping the harness's `Models` object and watching the normalized event stream for the first content event; the `start` event is skipped because providers push it when response headers arrive, which measures TTFB rather than the first token. It records `gen_ai.client.inference.time_to_first_chunk` and `gen_ai.client.inference.time_per_output_chunk` in `genai-0.1.0`, `gen_ai.client.operation.time_to_first_chunk` in 1.43, and `pi.llm.time_to_first_token` in 1.36/1.37, plus the same `gen_ai.response.time_to_first_chunk` span attribute as the coding-agent path. The wrapper leaves the host telemetry context untouched, so pi-ai's `pi.ai.*` spans and events are not emitted; the LLM span carries only `gen_ai.*` data. Durable's `pi.durable.*` and Chord's spans remain no-op in Pi Roam until it passes a host telemetry adapter. `pi.session.end` and the final flush run from `WorkerRuntime.atEnd`.
