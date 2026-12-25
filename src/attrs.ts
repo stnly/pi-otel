@@ -123,7 +123,18 @@ export const ATTR_PI_INTERACTION_ID = "pi.interaction.id";
 export const ATTR_PI_INTERACTION_ORIGIN = "pi.interaction.origin";
 export const ATTR_PI_CANCELLED = "pi.cancelled";
 export const ATTR_PI_ORPHANED = "pi.orphaned";
+/** True on a span synthesized from a completion hook whose start hook never ran. */
+export const ATTR_PI_MISSING_START = "pi.missing_start";
+/** How a run ended: `answered` or `unanswered`. */
+export const ATTR_PI_TURN_OUTCOME = "pi.turn.outcome";
+/** The run's end reason (`answer`, `terminate`, or a run failure reason). */
+export const ATTR_PI_TURN_REASON = "pi.turn.reason";
+/** Set when an answered run's after-answer tasks were cut short. */
+export const ATTR_PI_TURN_CUT = "pi.turn.cut";
 export const ATTR_PI_ERROR_COUNT = "pi.error_count";
+
+// Span event names (extension-specific)
+export const EVENT_PI_ANSWER_COMMITTED = "pi.answer.committed";
 
 // ---------------------------------------------------------------------------
 // Span names

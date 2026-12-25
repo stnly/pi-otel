@@ -66,10 +66,17 @@ import {
   ATTR_GEN_AI_TOOL_NAME,
   ATTR_PI_CANCELLED,
   ATTR_PI_CWD,
+  ATTR_PI_MISSING_START,
+  ATTR_PI_ORPHANED,
   ATTR_PI_SESSION_ID,
   ATTR_PI_TOOL_IS_ERROR,
+  ATTR_PI_TURN_CUT,
+  ATTR_PI_TURN_OUTCOME,
+  ATTR_PI_TURN_REASON,
+  EVENT_PI_ANSWER_COMMITTED,
   GEN_AI_SYSTEM,
   SPAN_LLM_REQUEST,
+  SPAN_TURN,
   clampAttr,
   spanToolName,
   structuredAttr,
@@ -122,12 +129,19 @@ export interface TraceCoreOptions {
   sessionId?: string;
   /** Working directory stamped on metrics and logs. */
   cwd?: string;
+  /**
+   * Emit a `pi.turn` span per run, closed by `generation.onRunEnd`. Only set
+   * this when the host binds the `afterRun` and `onRunEnd` hooks; a host that
+   * never calls `onRunEnd` would leave every turn span open.
+   */
+  turns?: boolean;
 }
 
 /** What the handlers read from the host's hook api. */
 export interface TraceHookApi {
   readonly conversationId: unknown;
-  readonly taskId: unknown;
+  /** Absent from `RunEndApi` (the `onRunEnd` hook). */
+  readonly taskId?: unknown;
   now?(): number;
   /** The host's `Models` object; generation calls `streamSimple` on it. */
   readonly models?: TraceModels;
@@ -176,6 +190,20 @@ export interface TraceModelRef {
   readonly api?: string;
 }
 
+/** The `afterRun` summary: a final answer or a terminating tool round. */
+export interface TraceRunSummary {
+  readonly reason: string;
+}
+
+/** The `onRunEnd` record: every run's end, answered or unanswered. */
+export interface TraceRunEnd {
+  readonly kind: "answered" | "unanswered";
+  readonly reason: string;
+  readonly detail?: string;
+  readonly taskId?: unknown;
+  readonly cut?: string;
+}
+
 interface OpenLlm {
   span: Span;
 }
@@ -202,6 +230,8 @@ interface StreamRecord {
 
 interface ConversationTrace {
   llm: Map<string, OpenLlm>;
+  /** Open `pi.turn` span for the run under way, when turn spans are enabled. */
+  turn: Span | undefined;
   /** Span context of the last model call, kept after that span ends so a tool can link to it. */
   lastLlm: SpanContext | undefined;
   tools: Map<string, Span>;
@@ -302,6 +332,8 @@ export interface TraceHandlers {
     beforeRequest(request: { readonly messages: readonly { readonly role?: unknown; readonly content?: unknown }[] }, api: TraceHookApi): undefined;
     beforeProviderRequest(request: { readonly model: TraceModelRef }, api: TraceHookApi): undefined;
     afterResponse(message: TraceAssistantMessage, api: TraceHookApi): undefined;
+    afterRun(run: TraceRunSummary, api: TraceHookApi): undefined;
+    onRunEnd(end: TraceRunEnd, api: TraceHookApi): undefined;
   };
   readonly tool: {
     beforeTool(call: TraceToolCall, api: TraceHookApi): undefined;
@@ -320,6 +352,7 @@ export interface TraceHandlers {
 
 /** Builds the Durable hook handlers over one tracer (and optional metrics/logger). */
 export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
+  const turnSpans = options.turns === true;
   const capture = options.captureContent ?? "metadata_only";
   const semconv = options.semconv ?? DEFAULT_SEMCONV;
   const capturePrompt = capture !== "metadata_only";
@@ -346,6 +379,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     if (found) return found;
     const created: ConversationTrace = {
       llm: new Map(),
+      turn: undefined,
       lastLlm: undefined,
       tools: new Map(),
       toolStarts: new Map(),
@@ -514,9 +548,17 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
     }
   };
 
-  function start(conversationId: string, name: string, attributes: Attributes, kind: SpanKind): { span: Span } {
+  function start(
+    conversationId: string,
+    name: string,
+    attributes: Attributes,
+    kind: SpanKind,
+    parent?: Span,
+  ): { span: Span } {
     // A remote parent with this trace id makes the SDK continue it instead of minting one.
-    const root = trace.setSpanContext(ROOT_CONTEXT, spanContextFor(conversationId));
+    const parentContext = parent
+      ? trace.setSpan(ROOT_CONTEXT, parent)
+      : trace.setSpanContext(ROOT_CONTEXT, spanContextFor(conversationId));
     const span = options.tracer.startSpan(
       name,
       {
@@ -527,9 +569,53 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
           ...attributes,
         },
       },
-      root,
+      parentContext,
     );
     return { span };
+  }
+
+  /** The conversation's open `pi.turn` span, created on first use. Undefined when turn spans are off. */
+  function ensureTurn(conversationId: string, state: ConversationTrace): Span | undefined {
+    if (!turnSpans) return undefined;
+    if (state.turn === undefined) {
+      state.turn = start(conversationId, SPAN_TURN, commonAttrs(conversationId), SpanKind.INTERNAL).span;
+    }
+    return state.turn;
+  }
+
+  /** Ends any open model and tool spans in the conversation, tagged with `attr`. */
+  function endOpenSpans(state: ConversationTrace, attr: string): void {
+    for (const opened of state.llm.values()) {
+      opened.span.setAttribute(attr, true);
+      opened.span.end();
+    }
+    state.llm.clear();
+    for (const span of state.tools.values()) {
+      span.setAttribute(attr, true);
+      span.end();
+    }
+    state.tools.clear();
+    state.toolStarts.clear();
+  }
+
+  /** Closes a conversation: ends its open spans (cancelled) and records its agent metrics. */
+  function closeConversation(conversationId: string): void {
+    const state = conversations.get(conversationId);
+    if (!state) return;
+    recordAgentInvocation(conversationId, state);
+    conversations.delete(conversationId);
+    endOpenSpans(state, ATTR_PI_CANCELLED);
+    if (state.turn !== undefined) {
+      state.turn.setAttribute(ATTR_PI_CANCELLED, true);
+      state.turn.end();
+      state.turn = undefined;
+    }
+    for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+      if (pendingRequests[index]?.conversationId === conversationId) pendingRequests.splice(index, 1);
+    }
+    for (let index = openStreams.length - 1; index >= 0; index -= 1) {
+      if (openStreams[index]?.request?.conversationId === conversationId) openStreams.splice(index, 1);
+    }
   }
 
   return {
@@ -538,7 +624,17 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         const conversationId = String(api.conversationId);
         const taskId = String(api.taskId);
         const state = bucket(conversationId);
-        state.llm.get(taskId)?.span.end();
+        // A model call that never got a response (same task retried, or a
+        // handover that skipped afterResponse) is closed as orphaned.
+        for (const opened of state.llm.values()) {
+          opened.span.setAttribute(ATTR_PI_ORPHANED, true);
+          opened.span.end();
+        }
+        state.llm.clear();
+        for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+          if (pendingRequests[index]?.conversationId === conversationId) pendingRequests.splice(index, 1);
+        }
+        const turn = ensureTurn(conversationId, state);
         const attributes: Attributes = { [ATTR_GEN_AI_OPERATION_NAME]: "chat" };
         if (capturePrompt && request.messages.length > 0) {
           attributes[ATTR_GEN_AI_INPUT_MESSAGES] =
@@ -557,6 +653,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
           semconv === "genai-0.1.0" ? "chat" : SPAN_LLM_REQUEST,
           attributes,
           SpanKind.CLIENT,
+          turn,
         );
         opened.span.setAttribute("pi.durable.task_id", taskId);
         state.llm.set(taskId, opened);
@@ -638,11 +735,28 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       afterResponse(message, api) {
         const conversationId = String(api.conversationId);
         const taskId = String(api.taskId);
-        const state = conversations.get(conversationId);
-        const opened = state?.llm.get(taskId);
-        if (!state || !opened) return undefined;
+        const state = bucket(conversationId);
+        let opened = state.llm.get(taskId);
+        if (opened) {
+          state.llm.delete(taskId);
+        } else {
+          // The start hook was not observed (facet loaded mid-run, or a
+          // successor generation that failed before beforeRequest). Synthesize
+          // the span so the response and its usage are not dropped.
+          const attributes: Attributes = {
+            [ATTR_GEN_AI_OPERATION_NAME]: "chat",
+            [ATTR_PI_MISSING_START]: true,
+          };
+          if (semconv === "1.43" || semconv === "genai-0.1.0") attributes[ATTR_GEN_AI_REQUEST_STREAM] = true;
+          opened = start(
+            conversationId,
+            semconv === "genai-0.1.0" ? "chat" : SPAN_LLM_REQUEST,
+            attributes,
+            SpanKind.CLIENT,
+            ensureTurn(conversationId, state),
+          );
+        }
         state.lastLlm = opened.span.spanContext();
-        state.llm.delete(taskId);
 
         const key = `${conversationId}:${taskId}`;
         const started = starts.get(key);
@@ -719,6 +833,41 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         finishLlm(opened.span, message, capturePrompt, keys, semconv === "genai-0.1.0");
         return undefined;
       },
+      afterRun(run, api) {
+        const conversationId = String(api.conversationId);
+        const turn = conversations.get(conversationId)?.turn;
+        if (turn === undefined) return undefined;
+        turn.addEvent(EVENT_PI_ANSWER_COMMITTED, { [ATTR_PI_TURN_REASON]: run.reason });
+        return undefined;
+      },
+      onRunEnd(end, api) {
+        const conversationId = String(api.conversationId);
+        const state = conversations.get(conversationId);
+        if (!state) return undefined;
+        const turn = state.turn;
+        if (turn !== undefined) {
+          turn.setAttribute(ATTR_PI_TURN_OUTCOME, end.kind);
+          turn.setAttribute(ATTR_PI_TURN_REASON, end.reason);
+          if (end.cut !== undefined) turn.setAttribute(ATTR_PI_TURN_CUT, end.cut);
+          if (end.kind === "unanswered") {
+            turn.setStatus({ code: SpanStatusCode.ERROR, message: end.reason });
+          }
+          if (end.reason === "aborted" || end.cut === "aborted") turn.setAttribute(ATTR_PI_CANCELLED, true);
+        }
+        // Any model or tool span still open when the run ended was abandoned.
+        endOpenSpans(state, ATTR_PI_ORPHANED);
+        for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
+          if (pendingRequests[index]?.conversationId === conversationId) pendingRequests.splice(index, 1);
+        }
+        for (let index = openStreams.length - 1; index >= 0; index -= 1) {
+          if (openStreams[index]?.request?.conversationId === conversationId) openStreams.splice(index, 1);
+        }
+        if (turn !== undefined) {
+          turn.end();
+          state.turn = undefined;
+        }
+        return undefined;
+      },
     },
     tool: {
       beforeTool(call, api) {
@@ -734,7 +883,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
             semconv === "genai-0.1.0" ? structuredAttr(call.arguments) : clampAttr(call.arguments);
         }
         const toolName = semconv === "genai-0.1.0" ? `execute_tool ${call.name}` : spanToolName(call.name);
-        const opened = start(conversationId, toolName, attributes, SpanKind.INTERNAL);
+        const opened = start(conversationId, toolName, attributes, SpanKind.INTERNAL, ensureTurn(conversationId, state));
         if (state.lastLlm?.traceId && state.lastLlm.spanId) opened.span.addLink({ context: state.lastLlm });
         state.tools.set(call.id, opened.span);
         state.toolStarts.set(call.id, performance.now());
@@ -742,10 +891,22 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       },
       afterTool(call, result, api) {
         const conversationId = String(api.conversationId);
-        const state = conversations.get(conversationId);
-        const span = state?.tools.get(call.id);
-        if (!state || !span) return undefined;
-        state.tools.delete(call.id);
+        const state = bucket(conversationId);
+        let span = state.tools.get(call.id);
+        if (span !== undefined) {
+          state.tools.delete(call.id);
+        } else {
+          // The start hook was not observed. Synthesize the span so the tool
+          // result and its error flag still land on the conversation's trace.
+          const attributes: Attributes = {
+            [ATTR_GEN_AI_OPERATION_NAME]: "execute_tool",
+            [ATTR_GEN_AI_TOOL_NAME]: call.name,
+            [ATTR_GEN_AI_TOOL_CALL_ID]: call.id,
+            [ATTR_PI_MISSING_START]: true,
+          };
+          const toolName = semconv === "genai-0.1.0" ? `execute_tool ${call.name}` : spanToolName(call.name);
+          span = start(conversationId, toolName, attributes, SpanKind.INTERNAL, ensureTurn(conversationId, state)).span;
+        }
         const toolStartedAt = state.toolStarts.get(call.id);
         state.toolStarts.delete(call.id);
         state.toolCalls += 1;
@@ -808,8 +969,10 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
         });
       },
       end(reason = "worker_end") {
-        for (const [conversationId, state] of conversations) {
-          recordAgentInvocation(conversationId, state);
+        // Close every conversation first: open model, tool and turn spans are
+        // marked cancelled and ended, so they reach the exporter before shutdown.
+        for (const conversationId of [...conversations.keys()]) {
+          closeConversation(conversationId);
         }
         const elapsedSec = Math.max(0, (Date.now() - sessionStartedAt) / 1000);
         try {
@@ -823,21 +986,7 @@ export function createTraceHandlers(options: TraceCoreOptions): TraceHandlers {
       },
     },
     endConversation(conversationId) {
-      const state = conversations.get(conversationId);
-      if (!state) return;
-      recordAgentInvocation(conversationId, state);
-      conversations.delete(conversationId);
-      for (const opened of state.llm.values()) {
-        opened.span.setAttribute(ATTR_PI_CANCELLED, true);
-        opened.span.end();
-      }
-      for (const span of state.tools.values()) {
-        span.setAttribute(ATTR_PI_CANCELLED, true);
-        span.end();
-      }
-      for (let index = pendingRequests.length - 1; index >= 0; index -= 1) {
-        if (pendingRequests[index]?.conversationId === conversationId) pendingRequests.splice(index, 1);
-      }
+      closeConversation(conversationId);
     },
   };
 }

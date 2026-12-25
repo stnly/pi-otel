@@ -64,6 +64,8 @@ export default defineFacet((host, _self) => {
       selfLogs: cfg.selfLogs,
       sessionId: String(runtime.session),
       cwd: cfg.cwd,
+      // Roam binds afterRun and onRunEnd below, so each run gets a closed turn span.
+      turns: true,
     });
 
     const extension: Extension = defineExtension({
@@ -73,6 +75,8 @@ export default defineFacet((host, _self) => {
           beforeRequest: (request, api) => handlers.generation.beforeRequest(request, api),
           beforeProviderRequest: (request, api) => handlers.generation.beforeProviderRequest(request, api),
           afterResponse: (message, api) => handlers.generation.afterResponse(message, api),
+          afterRun: (run, api) => handlers.generation.afterRun(run, api),
+          onRunEnd: (end, api) => handlers.generation.onRunEnd(end, api),
         }),
         hook(ToolTask, {
           beforeTool: (call, api) => handlers.tool.beforeTool(call, api),
