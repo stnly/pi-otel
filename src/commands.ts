@@ -42,7 +42,7 @@ export function registerCommands(
       const traceId = getTracker()?.activeTraceId();
       const lines = [
         `enabled            ${c.enabled}`,
-        `endpoint           ${c.endpoint}`,
+        `endpoint           ${c.endpoint || "(none)"}`,
         `traces             ${c.traces.enabled ? c.tracesEndpoint : "(off)"}${h.tracesError ? `  ERROR: ${h.tracesError}` : ""}`,
         `traces exporters   ${c.tracesExporters.join(",")}`,
         `metrics            ${c.metrics.enabled ? c.metricsEndpoint : "(off)"}${h.metricsError ? `  ERROR: ${h.metricsError}` : ""}`,

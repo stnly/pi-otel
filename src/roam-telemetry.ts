@@ -350,9 +350,9 @@ function temporalityPreference(): AggregationTemporalityPreference {
 function traceExporter(cfg: ResolvedConfig): SpanExporter {
   const timeoutMillis = timeoutOf(cfg.tracesExportTimeoutMs, cfg.shutdownTimeoutMs);
   if (cfg.protocol === "grpc") {
-    return new TraceGrpcExporter({ url: cfg.tracesEndpoint, metadata: metadataOf(cfg.headers), timeoutMillis });
+    return new TraceGrpcExporter({ url: cfg.tracesEndpoint, metadata: metadataOf(cfg.tracesHeaders), timeoutMillis });
   }
-  const options = { url: cfg.tracesEndpoint, headers: cfg.headers, timeoutMillis };
+  const options = { url: cfg.tracesEndpoint, headers: cfg.tracesHeaders, timeoutMillis };
   return cfg.protocol === "http/json" ? new TraceHttpExporter(options) : new TraceProtoExporter(options);
 }
 
@@ -362,14 +362,14 @@ function metricExporter(cfg: ResolvedConfig): PushMetricExporter {
   if (cfg.protocol === "grpc") {
     return new MetricGrpcExporter({
       url: cfg.metricsEndpoint,
-      metadata: metadataOf(cfg.headers),
+      metadata: metadataOf(cfg.metricsHeaders),
       timeoutMillis,
       temporalityPreference: temporalityPreferenceValue,
     });
   }
   const options = {
     url: cfg.metricsEndpoint,
-    headers: cfg.headers,
+    headers: cfg.metricsHeaders,
     timeoutMillis,
     temporalityPreference: temporalityPreferenceValue,
   };
@@ -379,9 +379,9 @@ function metricExporter(cfg: ResolvedConfig): PushMetricExporter {
 function logExporter(cfg: ResolvedConfig): LogRecordExporter {
   const timeoutMillis = timeoutOf(cfg.logsExportTimeoutMs, cfg.shutdownTimeoutMs);
   if (cfg.protocol === "grpc") {
-    return new LogGrpcExporter({ url: cfg.logsEndpoint, metadata: metadataOf(cfg.headers), timeoutMillis });
+    return new LogGrpcExporter({ url: cfg.logsEndpoint, metadata: metadataOf(cfg.logsHeaders), timeoutMillis });
   }
-  const options = { url: cfg.logsEndpoint, headers: cfg.headers, timeoutMillis };
+  const options = { url: cfg.logsEndpoint, headers: cfg.logsHeaders, timeoutMillis };
   return cfg.protocol === "http/json" ? new LogHttpExporter(options) : new LogProtoExporter(options);
 }
 

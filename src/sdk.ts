@@ -68,7 +68,7 @@ import {
   ATTR_SERVICE_NAME,
   ATTR_SERVICE_VERSION,
 } from "@opentelemetry/semantic-conventions";
-import type { ExporterToken, Protocol, ResolvedConfig } from "./config.js";
+import { isValidEndpoint, type ExporterToken, type Protocol, type ResolvedConfig } from "./config.js";
 import { createMetrics, type Metrics } from "./metrics.js";
 import { createLogger } from "./logging.js";
 import type { Logger } from "@opentelemetry/api-logs";
@@ -467,10 +467,11 @@ export function effectiveExporterTokens(
   tokens: ExporterToken[],
   hasUI: boolean,
   mode: string | undefined = undefined,
+  otlpAvailable = true,
 ): ExporterToken[] {
   const consoleCorruptsChannel = hasUI || mode === "json";
   let effective = consoleCorruptsChannel ? tokens.filter((t) => t !== "console") : [...tokens];
-  if (effective.length === 0) effective = ["otlp"];
+  if (effective.length === 0) effective = otlpAvailable ? ["otlp"] : ["none"];
   return effective;
 }
 
@@ -561,7 +562,7 @@ export async function startRuntime(
   const agentOpts = { httpAgentOptions: socketReaper.agentFactory };
   let traceProvider: TracerProvider | undefined;
   if (cfg.enabled && cfg.traces.enabled) {
-    const traceTokens = effectiveExporterTokens(cfg.tracesExporters, hasUI, mode);
+    const traceTokens = effectiveExporterTokens(cfg.tracesExporters, hasUI, mode, isValidEndpoint(cfg.tracesEndpoint, cfg.protocol));
     if (signalExportersActive(traceTokens)) {
       const spanProcessors = [];
       for (const token of traceTokens) {
@@ -573,7 +574,7 @@ export async function startRuntime(
           let exporter: SpanExporter;
           try {
             exporter = trackHealth(
-              await newTraceExporter(cfg.protocol, { url: cfg.tracesEndpoint, headers: cfg.headers, timeoutMillis: boundedExportTimeout(cfg.tracesExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
+              await newTraceExporter(cfg.protocol, { url: cfg.tracesEndpoint, headers: cfg.tracesHeaders, timeoutMillis: boundedExportTimeout(cfg.tracesExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
               (ok, count, err) => {
                 if (ok) { health.spansExported += count; health.tracesError = undefined; }
                 else { health.tracesError = err; }
@@ -611,7 +612,7 @@ export async function startRuntime(
   // --- Metrics ---
   let meterProvider: MeterProvider | undefined;
   if (cfg.enabled && cfg.metrics.enabled) {
-    const metricTokens = effectiveExporterTokens(cfg.metricsExporters, hasUI, mode);
+    const metricTokens = effectiveExporterTokens(cfg.metricsExporters, hasUI, mode, isValidEndpoint(cfg.metricsEndpoint, cfg.protocol));
     if (signalExportersActive(metricTokens)) {
       const readers = [];
       for (const token of metricTokens) {
@@ -620,7 +621,7 @@ export async function startRuntime(
           let exporter: PushMetricExporter;
           try {
             exporter = trackHealth(
-              await newMetricExporter(cfg.protocol, { url: cfg.metricsEndpoint, headers: cfg.headers, timeoutMillis: boundedExportTimeout(cfg.metricsExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
+              await newMetricExporter(cfg.protocol, { url: cfg.metricsEndpoint, headers: cfg.metricsHeaders, timeoutMillis: boundedExportTimeout(cfg.metricsExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
               (ok, _count, err) => {
                 if (ok) { health.metricBatchesExported++; health.metricsError = undefined; }
                 else { health.metricsError = err; }
@@ -651,7 +652,7 @@ export async function startRuntime(
   // --- Logs ---
   let loggerProvider: LoggerProvider | undefined;
   if (cfg.enabled && cfg.logs.enabled) {
-    const logTokens = effectiveExporterTokens(cfg.logsExporters, hasUI, mode);
+    const logTokens = effectiveExporterTokens(cfg.logsExporters, hasUI, mode, isValidEndpoint(cfg.logsEndpoint, cfg.protocol));
     if (signalExportersActive(logTokens)) {
       const processors = [];
       for (const token of logTokens) {
@@ -660,7 +661,7 @@ export async function startRuntime(
           let exporter: LogRecordExporter;
           try {
             exporter = trackHealth(
-              await newLogExporter(cfg.protocol, { url: cfg.logsEndpoint, headers: cfg.headers, timeoutMillis: boundedExportTimeout(cfg.logsExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
+              await newLogExporter(cfg.protocol, { url: cfg.logsEndpoint, headers: cfg.logsHeaders, timeoutMillis: boundedExportTimeout(cfg.logsExportTimeoutMs, cfg.shutdownTimeoutMs), ...agentOpts }),
               (ok, count, err) => {
                 if (ok) { health.logRecordsExported += count; health.logsError = undefined; }
                 else { health.logsError = err; }

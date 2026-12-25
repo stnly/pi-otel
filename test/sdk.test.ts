@@ -83,7 +83,24 @@ afterEach(() => {
 
 // Use a configurable endpoint so exporters don't actually try a real host.
 function cfg(overrides: Record<string, unknown> = {}) {
-  return { ...resolveConfig("/test"), endpoint: "http://127.0.0.1:9", ...overrides } as ReturnType<typeof resolveConfig>;
+  const base = resolveConfig("/test");
+  return {
+    ...base,
+    endpoint: "http://127.0.0.1:9",
+    tracesEndpoint: "http://127.0.0.1:9/v1/traces",
+    metricsEndpoint: "http://127.0.0.1:9/v1/metrics",
+    logsEndpoint: "http://127.0.0.1:9/v1/logs",
+    traces: { enabled: true },
+    metrics: { enabled: true },
+    logs: { enabled: true },
+    tracesExporters: ["otlp"],
+    metricsExporters: ["otlp"],
+    logsExporters: ["otlp"],
+    tracesHeaders: {},
+    metricsHeaders: {},
+    logsHeaders: {},
+    ...overrides,
+  } as ReturnType<typeof resolveConfig>;
 }
 
 describe("startRuntime", () => {
@@ -98,6 +115,31 @@ describe("startRuntime", () => {
       assert.ok(rt.logger, "logger bound to this runtime");
       assert.ok(typeof rt.flush === "function");
       assert.ok(typeof rt.shutdown === "function");
+    } finally {
+      await rt.shutdown();
+    }
+  });
+
+  test("an unconfigured host builds no providers and records no errors", async () => {
+    const rt = await startRuntime(cfg({
+      endpoint: "",
+      tracesEndpoint: "",
+      metricsEndpoint: "",
+      logsEndpoint: "",
+      traces: { enabled: false },
+      metrics: { enabled: false },
+      logs: { enabled: false },
+      tracesExporters: ["none"],
+      metricsExporters: ["none"],
+      logsExporters: ["none"],
+    }));
+    try {
+      assert.equal(rt.traceProvider, undefined);
+      assert.equal(rt.meterProvider, undefined);
+      assert.equal(rt.loggerProvider, undefined);
+      assert.equal(rt.health.tracesError, undefined);
+      assert.equal(rt.health.metricsError, undefined);
+      assert.equal(rt.health.logsError, undefined);
     } finally {
       await rt.shutdown();
     }
@@ -558,6 +600,11 @@ describe("effectiveExporterTokens", () => {
 
   test("order and dedupe are preserved by the caller's parse; stripping keeps order", () => {
     assert.deepEqual(effectiveExporterTokens(["console", "otlp", "none"], true, "tui"), ["otlp", "none"]);
+  });
+
+  test("console-only without an endpoint does not fall back to otlp", () => {
+    assert.deepEqual(effectiveExporterTokens(["console"], true, "tui", false), ["none"]);
+    assert.deepEqual(effectiveExporterTokens(["console"], false, "json", false), ["none"]);
   });
 });
 

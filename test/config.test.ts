@@ -133,11 +133,26 @@ describe("resolveSignalEndpoint", () => {
 // --- defaults ---------------------------------------------------------------
 
 describe("defaults", () => {
-  test("all three signals enabled by default", () => {
+  test("all three signals enabled when an endpoint is configured", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     const c = resolveConfig("/nonexistent");
     assert.equal(c.traces.enabled, true);
     assert.equal(c.metrics.enabled, true);
     assert.equal(c.logs.enabled, true);
+  });
+
+  test("no endpoint configured leaves every signal off and inert", () => {
+    const c = resolveConfig("/nonexistent");
+    assert.equal(c.endpoint, "");
+    assert.equal(c.tracesEndpoint, "");
+    assert.equal(c.metricsEndpoint, "");
+    assert.equal(c.logsEndpoint, "");
+    assert.equal(c.traces.enabled, false);
+    assert.equal(c.metrics.enabled, false);
+    assert.equal(c.logs.enabled, false);
+    assert.deepEqual(c.tracesExporters, ["none"]);
+    assert.deepEqual(c.metricsExporters, ["none"]);
+    assert.deepEqual(c.logsExporters, ["none"]);
   });
 
   test("default protocol is http/protobuf per OTel spec", () => {
@@ -145,10 +160,10 @@ describe("defaults", () => {
     assert.equal(c.protocol, "http/protobuf");
   });
 
-  test("default endpoint is localhost:4318", () => {
+  test("no default endpoint: unconfigured hosts do not post to localhost:4318", () => {
     const c = resolveConfig("/nonexistent");
-    assert.equal(c.endpoint, "http://localhost:4318");
-    assert.equal(c.tracesEndpoint, "http://localhost:4318/v1/traces");
+    assert.equal(c.endpoint, "");
+    assert.equal(c.tracesEndpoint, "");
   });
 
   test("default service.name is pi", () => {
@@ -168,6 +183,7 @@ describe("defaults", () => {
   });
 
   test("default exporter tokens and export intervals", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     const c = resolveConfig("/nonexistent");
     assert.deepEqual(c.tracesExporters, ["otlp"]);
     assert.deepEqual(c.metricsExporters, ["otlp"]);
@@ -207,11 +223,14 @@ describe("precedence", () => {
     assert.equal(c.metricsEndpoint, "http://base:4318/v1/metrics");
   });
 
-  test("OTEL_EXPORTER_OTLP_HEADERS merge into headers map", () => {
+  test("OTEL_EXPORTER_OTLP_HEADERS attach to the environment collector's origin", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://collector.example:4318";
     process.env.OTEL_EXPORTER_OTLP_HEADERS = "x-api-key=secret,region=us";
     const c = resolveConfig("/nonexistent");
-    assert.equal(c.headers["x-api-key"], "secret");
-    assert.equal(c.headers["region"], "us");
+    assert.equal(c.tracesHeaders["x-api-key"], "secret");
+    assert.equal(c.tracesHeaders["region"], "us");
+    assert.equal(c.metricsHeaders["x-api-key"], "secret");
+    assert.equal(c.logsHeaders["x-api-key"], "secret");
   });
 
   test("OTEL_RESOURCE_ATTRIBUTES parsed (URL-decoded) into resourceAttributes", () => {
@@ -303,6 +322,7 @@ describe("enable/disable", () => {
 
 describe("per-signal toggles", () => {
   test("PI_OTEL_TRACES=0 disables traces only", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     process.env.PI_OTEL_TRACES = "0";
     const c = resolveConfig("/nonexistent");
     assert.equal(c.traces.enabled, false);
@@ -311,6 +331,7 @@ describe("per-signal toggles", () => {
   });
 
   test("PI_OTEL_LOGS=false disables logs only", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     process.env.PI_OTEL_LOGS = "false";
     const c = resolveConfig("/nonexistent");
     assert.equal(c.logs.enabled, false);
@@ -414,18 +435,129 @@ describe("parseExporterTokensFromArray", () => {
 
 describe("exporter env precedence", () => {
   test("OTEL_TRACES_EXPORTER single console", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     process.env.OTEL_TRACES_EXPORTER = "console";
     assert.deepEqual(resolveConfig("/nonexistent").tracesExporters, ["console"]);
   });
 
   test("OTEL_METRICS_EXPORTER mixed case list", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     process.env.OTEL_METRICS_EXPORTER = " Console , OTLP ";
     assert.deepEqual(resolveConfig("/nonexistent").metricsExporters, ["console", "otlp"]);
   });
 
   test("OTEL_LOGS_EXPORTER dedupes", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector:4318";
     process.env.OTEL_LOGS_EXPORTER = "otlp,otlp";
     assert.deepEqual(resolveConfig("/nonexistent").logsExporters, ["otlp"]);
+  });
+});
+
+// --- endpoint validation and header binding ---------------------------------
+
+describe("endpoint fail-closed", () => {
+  test("an invalid selected endpoint disables that signal instead of falling back", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://collector.example:4318";
+    process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "not a url";
+    const c = resolveConfig("/nonexistent");
+    assert.equal(c.tracesEndpoint, "not a url");
+    assert.deepEqual(c.tracesExporters, ["none"]);
+    assert.equal(c.traces.enabled, false, "traces off, no fallback to the base endpoint");
+    assert.equal(c.metrics.enabled, true, "metrics still export to the base endpoint");
+    assert.equal(c.metricsEndpoint, "https://collector.example:4318/v1/metrics");
+  });
+
+  test("an invalid base endpoint disables every signal derived from it", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "ftp://collector.example";
+    const c = resolveConfig("/nonexistent");
+    assert.equal(c.traces.enabled, false);
+    assert.equal(c.metrics.enabled, false);
+    assert.equal(c.logs.enabled, false);
+    assert.deepEqual(c.tracesExporters, ["none"]);
+  });
+
+  test("a console exporter still works without an endpoint", () => {
+    process.env.OTEL_TRACES_EXPORTER = "console";
+    const c = resolveConfig("/nonexistent");
+    assert.deepEqual(c.tracesExporters, ["console"]);
+    assert.equal(c.traces.enabled, true);
+    assert.equal(c.metrics.enabled, false);
+  });
+
+  test("otlp drops out of a mixed exporter list when no endpoint is configured", () => {
+    process.env.OTEL_TRACES_EXPORTER = "otlp,console";
+    const c = resolveConfig("/nonexistent");
+    assert.deepEqual(c.tracesExporters, ["console"]);
+    assert.equal(c.traces.enabled, true);
+  });
+
+  test("a bare host:port endpoint is valid for grpc only", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "127.0.0.1:4317";
+    assert.equal(resolveConfig("/nonexistent").traces.enabled, false, "http needs a URL");
+    process.env.OTEL_EXPORTER_OTLP_PROTOCOL = "grpc";
+    const c = resolveConfig("/nonexistent");
+    assert.equal(c.tracesEndpoint, "127.0.0.1:4317");
+    assert.equal(c.traces.enabled, true);
+  });
+});
+
+describe("header origin binding", () => {
+  test("env headers are withheld when a settings endpoint points at another origin", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://collector.example:4318";
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = "authorization=Bearer secret";
+    const tmp = mkProjectSettings({
+      otel: { tracesEndpoint: "https://other.example:4318/v1/traces", headers: { "x-file-key": "file" } },
+    });
+    try {
+      const c = resolveConfig(tmp);
+      assert.equal(c.tracesEndpoint, "https://other.example:4318/v1/traces");
+      assert.deepEqual(c.tracesHeaders, { "x-file-key": "file" }, "env credentials stay with the env collector");
+      assert.equal(c.metricsHeaders.authorization, "Bearer secret", "metrics still use the env origin");
+    } finally {
+      rmrf(tmp);
+    }
+  });
+
+  test("env headers are withheld when no environment endpoint is set", () => {
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = "authorization=Bearer secret";
+    const tmp = mkProjectSettings({ otel: { endpoint: "https://collector.example:4318" } });
+    try {
+      const c = resolveConfig(tmp);
+      assert.equal(c.tracesEndpoint, "https://collector.example:4318/v1/traces");
+      assert.deepEqual(c.tracesHeaders, {});
+    } finally {
+      rmrf(tmp);
+    }
+  });
+
+  test("env headers attach per signal when the origin matches, including default ports", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://collector.example";
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = "authorization=Bearer secret";
+    process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "https://collector.example:443/other-path";
+    const tmp = mkProjectSettings({
+      otel: { metricsEndpoint: "http://collector.example/v1/metrics" },
+    });
+    try {
+      const c = resolveConfig(tmp);
+      assert.equal(c.tracesHeaders.authorization, "Bearer secret", "same origin, default port normalized");
+      assert.deepEqual(c.metricsHeaders, {}, "a settings endpoint on another scheme gets no env headers");
+      assert.equal(c.logsHeaders.authorization, "Bearer secret", "logs follow the base env endpoint");
+    } finally {
+      rmrf(tmp);
+    }
+  });
+
+  test("env headers override settings headers on the same origin only", () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://collector.example";
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = "x-key=env";
+    const tmp = mkProjectSettings({ otel: { headers: { "x-key": "file", "x-keep": "file" } } });
+    try {
+      const same = resolveConfig(tmp);
+      assert.equal(same.tracesHeaders["x-key"], "env");
+      assert.equal(same.tracesHeaders["x-keep"], "file");
+    } finally {
+      rmrf(tmp);
+    }
   });
 });
 

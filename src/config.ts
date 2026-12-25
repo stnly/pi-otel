@@ -47,16 +47,19 @@ export interface SignalConfig {
 export interface ResolvedConfig {
   /** Master kill switch. When false the extension is inert. */
   enabled: boolean;
-  /** Base OTLP endpoint, e.g. http://localhost:4318 or https://ingest.host.com. */
+  /** Base OTLP endpoint (empty when none is configured). */
   endpoint: string;
-  /** Per-signal endpoint overrides (already resolved, or derived from base). */
+  /** Per-signal endpoint overrides (already resolved, or derived from base; empty when unconfigured or invalid). */
   tracesEndpoint: string;
   metricsEndpoint: string;
   logsEndpoint: string;
   /** Wire protocol for all signals. */
   protocol: Protocol;
-  /** Headers sent on every export (auth, etc.). */
-  headers: Record<string, string>;
+  /** Headers per signal: settings headers, plus `OTEL_EXPORTER_OTLP_HEADERS` when the
+   * signal's endpoint origin matches the environment collector's origin. */
+  tracesHeaders: Record<string, string>;
+  metricsHeaders: Record<string, string>;
+  logsHeaders: Record<string, string>;
   /** `service.name` resource attribute (required by spec). */
   serviceName: string;
   /** Additional resource attributes from OTEL_RESOURCE_ATTRIBUTES. */
@@ -344,14 +347,57 @@ export function resolveSignalEndpoint(
   return `${trimmed}/v1/${signal}`;
 }
 
+/** A trimmed non-empty string, or undefined. */
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * True when `value` can be handed to an OTLP exporter for `protocol`: an
+ * http(s) URL, or (for gRPC) a bare host:port. A missing or invalid endpoint
+ * disables the signal's OTLP exporter instead of falling back elsewhere.
+ */
+export function isValidEndpoint(value: string | undefined, protocol: Protocol): boolean {
+  const trimmed = nonEmpty(value);
+  if (trimmed === undefined) return false;
+  if (protocol === "grpc" && /^[^\s/]+:\d+$/.test(trimmed)) return true;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** The origin (scheme, host, port) of an http(s) endpoint, or undefined. */
+function originOf(value: string | undefined): string | undefined {
+  const trimmed = nonEmpty(value);
+  if (trimmed === undefined) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when the token list leaves at least one exporter active. */
+function exportersActive(tokens: ExporterToken[]): boolean {
+  return tokens.length > 0 && !(tokens.length === 1 && tokens[0] === "none");
+}
+
 export function resolveConfig(cwd: string): ResolvedConfig {
   const project = readJson(join(cwd, ".pi", "settings.json"))?.otel ?? {};
   const global = readJson(join(homedir(), ".pi", "agent", "settings.json"))?.otel ?? {};
   // Project overrides global.
   const s: SettingsOtel = { ...global, ...project } as SettingsOtel;
 
-  const baseEndpoint =
-    envStr("OTEL_EXPORTER_OTLP_ENDPOINT") ?? s.endpoint ?? "http://localhost:4318";
+  const envBase = envStr("OTEL_EXPORTER_OTLP_ENDPOINT");
+  // No default endpoint: an unconfigured host stays inert rather than posting
+  // to localhost:4318.
+  const baseEndpoint = envBase ?? nonEmpty(s.endpoint);
 
   const protocol = normalizeProtocol(
     envStr(
@@ -361,10 +407,69 @@ export function resolveConfig(cwd: string): ResolvedConfig {
     ) ?? s.protocol,
   );
 
-  const headers = {
-    ...(s.headers ?? {}),
-    ...parseKv(process.env.OTEL_EXPORTER_OTLP_HEADERS),
+  // Per-signal endpoint: env explicit > settings explicit > derived from base.
+  // An invalid selected endpoint disables that signal; it never falls back.
+  const envTracesEndpoint = envStr("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+  const envMetricsEndpoint = envStr("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT");
+  const envLogsEndpoint = envStr("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+  const signalEndpoint = (
+    signal: "traces" | "metrics" | "logs",
+    envExplicit: string | undefined,
+    settingsExplicit: string | undefined,
+  ): string => {
+    const explicit = envExplicit ?? nonEmpty(settingsExplicit);
+    if (explicit !== undefined) return explicit;
+    return baseEndpoint === undefined ? "" : resolveSignalEndpoint(baseEndpoint, signal, protocol);
   };
+  const tracesEndpoint = signalEndpoint("traces", envTracesEndpoint, s.tracesEndpoint);
+  const metricsEndpoint = signalEndpoint("metrics", envMetricsEndpoint, s.metricsEndpoint);
+  const logsEndpoint = signalEndpoint("logs", envLogsEndpoint, s.logsEndpoint);
+
+  // Settings headers are explicit configuration for every endpoint. Env
+  // headers are credentials for the environment collector, so they attach
+  // only when the signal's endpoint shares that collector's origin.
+  const settingsHeaders: Record<string, string> = { ...(s.headers ?? {}) };
+  const envHeaders = parseKv(process.env.OTEL_EXPORTER_OTLP_HEADERS);
+  const headersFor = (endpoint: string, envEndpoint: string | undefined): Record<string, string> => {
+    const envOrigin = originOf(envEndpoint);
+    if (envOrigin !== undefined && originOf(endpoint) === envOrigin) {
+      return { ...settingsHeaders, ...envHeaders };
+    }
+    return { ...settingsHeaders };
+  };
+  const tracesHeaders = headersFor(tracesEndpoint, envTracesEndpoint ?? envBase);
+  const metricsHeaders = headersFor(metricsEndpoint, envMetricsEndpoint ?? envBase);
+  const logsHeaders = headersFor(logsEndpoint, envLogsEndpoint ?? envBase);
+
+  // An endpoint that is missing or unparseable removes `otlp` from that
+  // signal's exporters. With nothing left the signal is off; a console
+  // exporter still works without an endpoint.
+  const usableTokens = (tokens: ExporterToken[], endpoint: string): ExporterToken[] => {
+    if (isValidEndpoint(endpoint, protocol)) return tokens;
+    const kept = tokens.filter((token) => token !== "otlp");
+    return kept.length > 0 ? kept : ["none"];
+  };
+  const tracesExporters = usableTokens(
+    parseExporters(
+      process.env.OTEL_TRACES_EXPORTER,
+      parseExporterTokensFromArray(s.tracesExporters, ["otlp"]),
+    ),
+    tracesEndpoint,
+  );
+  const metricsExporters = usableTokens(
+    parseExporters(
+      process.env.OTEL_METRICS_EXPORTER,
+      parseExporterTokensFromArray(s.metricsExporters, ["otlp"]),
+    ),
+    metricsEndpoint,
+  );
+  const logsExporters = usableTokens(
+    parseExporters(
+      process.env.OTEL_LOGS_EXPORTER,
+      parseExporterTokensFromArray(s.logsExporters, ["otlp"]),
+    ),
+    logsEndpoint,
+  );
 
   // Master enable: PI_OTEL_DISABLED and the spec's OTEL_SDK_DISABLED are
   // kill switches and win over any enable flag. Then env enable, then settings.
@@ -393,27 +498,14 @@ export function resolveConfig(cwd: string): ResolvedConfig {
 
   return {
     enabled,
-    endpoint: baseEndpoint,
-    tracesEndpoint: resolveSignalEndpoint(
-      baseEndpoint,
-      "traces",
-      protocol,
-      envStr("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? s.tracesEndpoint,
-    ),
-    metricsEndpoint: resolveSignalEndpoint(
-      baseEndpoint,
-      "metrics",
-      protocol,
-      envStr("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") ?? s.metricsEndpoint,
-    ),
-    logsEndpoint: resolveSignalEndpoint(
-      baseEndpoint,
-      "logs",
-      protocol,
-      envStr("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") ?? s.logsEndpoint,
-    ),
+    endpoint: baseEndpoint ?? "",
+    tracesEndpoint,
+    metricsEndpoint,
+    logsEndpoint,
     protocol,
-    headers,
+    tracesHeaders,
+    metricsHeaders,
+    logsHeaders,
     serviceName: envStr("OTEL_SERVICE_NAME", "PI_OTEL_SERVICE_NAME") ?? s.serviceName ?? "pi",
     // Settings first; OTEL_RESOURCE_ATTRIBUTES overrides and extends.
     resourceAttributes: {
@@ -426,18 +518,9 @@ export function resolveConfig(cwd: string): ResolvedConfig {
       envNum(["OTEL_METRIC_EXPORT_INTERVAL", "PI_OTEL_METRIC_EXPORT_INTERVAL"], s.metricExportInterval ?? 10000),
       10000,
     ),
-    tracesExporters: parseExporters(
-      process.env.OTEL_TRACES_EXPORTER,
-      parseExporterTokensFromArray(s.tracesExporters, ["otlp"]),
-    ),
-    metricsExporters: parseExporters(
-      process.env.OTEL_METRICS_EXPORTER,
-      parseExporterTokensFromArray(s.metricsExporters, ["otlp"]),
-    ),
-    logsExporters: parseExporters(
-      process.env.OTEL_LOGS_EXPORTER,
-      parseExporterTokensFromArray(s.logsExporters, ["otlp"]),
-    ),
+    tracesExporters,
+    metricsExporters,
+    logsExporters,
     tracesExportInterval: clampExportIntervalMs(
       envNum(
         ["OTEL_BSP_SCHEDULE_DELAY", "OTEL_TRACES_EXPORT_INTERVAL"],
@@ -452,9 +535,9 @@ export function resolveConfig(cwd: string): ResolvedConfig {
       ),
       5000,
     ),
-    traces: { enabled: envBool(["PI_OTEL_TRACES"], s.traces ?? true) },
-    metrics: { enabled: envBool(["PI_OTEL_METRICS"], s.metrics ?? true) },
-    logs: { enabled: envBool(["PI_OTEL_LOGS"], s.logs ?? true) },
+    traces: { enabled: envBool(["PI_OTEL_TRACES"], s.traces ?? true) && exportersActive(tracesExporters) },
+    metrics: { enabled: envBool(["PI_OTEL_METRICS"], s.metrics ?? true) && exportersActive(metricsExporters) },
+    logs: { enabled: envBool(["PI_OTEL_LOGS"], s.logs ?? true) && exportersActive(logsExporters) },
     sampler: normalizeSampler(envStr("OTEL_TRACES_SAMPLER") ?? s.sampler),
     semconv: normalizeSemconv(envStr("PI_OTEL_SEMCONV") ?? s.semconv),
     tracesExportTimeoutMs: signalTimeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", s.tracesExportTimeoutMs),

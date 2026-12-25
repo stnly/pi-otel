@@ -183,6 +183,12 @@ describe("otel-status command", () => {
     assert.ok(!text.match(/^traces             \(off\).*ERROR:/m), "off traces must not show ERROR suffix");
   });
 
+  test("an unconfigured endpoint renders as (none)", async () => {
+    const { runStatus } = captureRegisterCommands(() => minimalRuntime({ endpoint: "" }));
+    const text = await runStatus();
+    assert.ok(text.includes("endpoint           (none)"));
+  });
+
   test("export errors surface inline", async () => {
     const health: Partial<ExportHealth> = {
       spansExported: 0,
