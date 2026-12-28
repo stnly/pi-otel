@@ -56,7 +56,20 @@ function minimalRuntime(
   health: Partial<ExportHealth> = {},
 ): TelemetryRuntime {
   const base = resolveConfig("/test");
-  const config = { ...base, ...configOverrides };
+  // resolveConfig reads OTEL_* env vars and the developer's own ~/.pi
+  // settings, so a bare resolveConfig("/test") is enabled on a configured
+  // machine and disabled on CI. Pin the signals so these tests are hermetic;
+  // explicit overrides in a test still win.
+  const config = {
+    ...base,
+    tracesEndpoint: "http://127.0.0.1:4318/v1/traces",
+    metricsEndpoint: "http://127.0.0.1:4318/v1/metrics",
+    logsEndpoint: "http://127.0.0.1:4318/v1/logs",
+    traces: { enabled: true },
+    metrics: { enabled: true },
+    logs: { enabled: true },
+    ...configOverrides,
+  };
   const fullHealth: ExportHealth = {
     spansAccepted: 0,
     spansExported: 0,
